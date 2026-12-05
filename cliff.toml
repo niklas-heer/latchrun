@@ -9,7 +9,7 @@ See [the release policy](docs/releasing.md) for versioning and compatibility.
 """
 body = """
 {% if version %}\
-## [{{ version | trim_start_matches(pat="v") }}](https://github.com/niklas-heer/latchrun/releases/tag/{{ version }}) — {{ timestamp | date(format="%Y-%m-%d") }}
+## [{{ version | trim_start_matches(pat="v") }}](https://github.com/niklas-heer/latchrun/releases/tag/{{ version }}) - {{ timestamp | date(format="%Y-%m-%d") }}
 {% else %}\
 ## Unreleased
 {% endif %}\

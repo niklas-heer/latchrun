@@ -3,6 +3,22 @@
 Generated from [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 See [the release policy](docs/releasing.md) for versioning and compatibility.
 
+## [0.3.2](https://github.com/niklas-heer/latchrun/releases/tag/v0.3.2) - 2026-12-05
+
+This release fixes session lifetimes on machines that sleep, two problems in the Linux sandbox, and two smaller issues with upgrades and configuration. After upgrading, run `latchrun service start` to replace the old service. Restarting it ends its sessions.
+
+### Fixes
+
+- **session:** Time asleep now counts toward session and credential cache lifetimes. Before, a sleeping laptop could keep a session or cached credential alive past its reported `expires_at`. A command still running in a session that expired during sleep is cancelled on wake. Command timeouts still count only time awake. ([72511fb](https://github.com/niklas-heer/latchrun/commit/72511fb))
+- **sandbox:** HTTPS clients in a Linux sandbox with network access can now verify servers on Arch and other distributions. Latchrun now mounts the system certificate and TLS policy directories and the file that `/etc/resolv.conf` points to. Private key directories stay hidden unless a profile grants them. ([9fe509b](https://github.com/niklas-heer/latchrun/commit/9fe509b))
+- **sandbox:** `ssh` now works inside the Linux sandbox. Latchrun generates `/etc/passwd` and `/etc/group` with only the current user and group, and never mounts the host files. ([faa047e](https://github.com/niklas-heer/latchrun/commit/faa047e))
+- **service:** On Linux, a running service keeps running commands after a package upgrade replaces its executable. `service status` then reports `binary_replaced`, and `service start` restarts the service. ([8331025](https://github.com/niklas-heer/latchrun/commit/8331025))
+- **cli:** An empty `XDG_CONFIG_HOME` is now treated as unset. Help and version output no longer look up the data directory. ([0722f5a](https://github.com/niklas-heer/latchrun/commit/0722f5a))
+
+### Documentation
+
+- Added install instructions for Arch Linux and Omarchy through the signed `[nheer]` pacman repository (`x86_64`). ([256f7dc](https://github.com/niklas-heer/latchrun/commit/256f7dc))
+
 ## [0.3.1](https://github.com/niklas-heer/latchrun/releases/tag/v0.3.1) — 2026-11-09
 
 The v0.3.0 tag was never released because its packaging check failed; this is the first release with these changes.
