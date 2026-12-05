@@ -38,7 +38,7 @@ pub struct SandboxPolicy {
     pub keychain: bool,
 }
 
-/// Keep this object alive until spawning: the Linux filter descriptor is owned here.
+/// Keep this object alive until spawning: the Linux sandbox descriptors are owned here.
 pub struct PreparedCommand {
     pub command: Command,
     #[cfg(target_os = "linux")]
@@ -286,24 +286,7 @@ fn platform_prepare(
     if !terminal {
         command.arg("--new-session");
     }
-    for path in [
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/lib",
-        "/lib64",
-        "/etc/ld.so.cache",
-        "/etc/ld.so.conf",
-        "/etc/ld.so.conf.d",
-    ] {
-        if Path::new(path).exists() {
-            command.args(["--ro-bind", path, path]);
-        }
-    }
-    // These precede explicit grants, so a profile that grants them wins.
-    if profile.sandbox.network == NetworkPolicy::Allow {
-        trust_stores(&mut command);
-    }
+    let mut files = runtime_mounts(&mut command, profile)?;
     command
         .arg("--ro-bind")
         .arg(&profile.project)
@@ -314,7 +297,6 @@ fn platform_prepare(
     for path in &profile.sandbox.write_paths {
         command.arg("--bind").arg(path).arg(path);
     }
-    let mut files = Vec::new();
     if profile.sandbox.network == NetworkPolicy::Allow {
         command.arg("--share-net");
         for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"] {
@@ -342,11 +324,10 @@ fn platform_prepare(
                 .arg("--remount-ro")
                 .arg(path);
         } else {
-            use nix::fcntl::{FcntlArg, FdFlag, fcntl};
             let empty: std::os::fd::OwnedFd = fs::File::open("/dev/null")
                 .map_err(|_| unavailable())?
                 .into();
-            fcntl(&empty, FcntlArg::F_SETFD(FdFlag::empty())).map_err(|_| unavailable())?;
+            inherit(&empty)?;
             command
                 .arg("--ro-bind-data")
                 .arg(empty.as_raw_fd().to_string())
@@ -363,6 +344,40 @@ fn platform_prepare(
         command,
         _files: files,
     })
+}
+
+/// What every sandbox contains before the profile's own grants, which therefore
+/// take precedence: OS runtime roots, the account and certificates.
+#[cfg(target_os = "linux")]
+fn runtime_mounts(
+    command: &mut Command,
+    profile: &Profile,
+) -> Result<Vec<std::os::fd::OwnedFd>, Failure> {
+    for path in [
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.conf",
+        "/etc/ld.so.conf.d",
+    ] {
+        if Path::new(path).exists() {
+            command.args(["--ro-bind", path, path]);
+        }
+    }
+    let mut files = Vec::new();
+    // These precede explicit grants, so a profile that grants them wins.
+    for (path, contents) in account_files() {
+        let data = data_pipe(contents.as_bytes())?;
+        bind_data(command, &data, "0444", path);
+        files.push(data);
+    }
+    if profile.sandbox.network == NetworkPolicy::Allow {
+        trust_stores(command);
+    }
+    Ok(files)
 }
 
 /// Public certificate authorities and TLS policy, wherever the distribution
@@ -385,12 +400,72 @@ fn trust_stores(command: &mut Command) {
     }
 }
 
+/// A one-user account database for the current IDs, so that tools such as `ssh`
+/// can look themselves up. The host's account files are never exposed.
+#[cfg(target_os = "linux")]
+fn account_files() -> [(&'static str, String); 2] {
+    use nix::unistd::{Group, User, getgid, getuid};
+
+    let (uid, gid) = (getuid(), getgid());
+    let field = |value: &str| !value.is_empty() && !value.contains([':', '\n', '\0']);
+    let user = User::from_uid(uid).ok().flatten();
+    let name = user
+        .as_ref()
+        .map(|user| user.name.clone())
+        .filter(|name| field(name))
+        .unwrap_or_else(|| format!("user{uid}"));
+    // The same directory the command receives as HOME.
+    let home = user
+        .and_then(|user| user.dir.into_os_string().into_string().ok())
+        .filter(|home| field(home))
+        .unwrap_or_else(|| "/tmp".into());
+    let group = Group::from_gid(gid)
+        .ok()
+        .flatten()
+        .map(|group| group.name)
+        .filter(|name| field(name))
+        .unwrap_or_else(|| format!("group{gid}"));
+    [
+        (
+            "/etc/passwd",
+            format!("{name}:x:{uid}:{gid}::{home}:/bin/sh\n"),
+        ),
+        ("/etc/group", format!("{group}:x:{gid}:\n")),
+    ]
+}
+
+#[cfg(target_os = "linux")]
+fn bind_data(command: &mut Command, data: &std::os::fd::OwnedFd, mode: &str, path: &str) {
+    use std::os::fd::AsRawFd;
+    command
+        .args(["--perms", mode, "--ro-bind-data"])
+        .arg(data.as_raw_fd().to_string())
+        .arg(path);
+}
+
+#[cfg(target_os = "linux")]
+fn inherit(descriptor: &std::os::fd::OwnedFd) -> Result<(), Failure> {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    fcntl(descriptor, FcntlArg::F_SETFD(FdFlag::empty())).map_err(|_| unavailable())?;
+    Ok(())
+}
+
+/// An inheritable descriptor yielding `bytes`, which must fit a pipe's buffer.
+#[cfg(target_os = "linux")]
+fn data_pipe(bytes: &[u8]) -> Result<std::os::fd::OwnedFd, Failure> {
+    use nix::unistd::{pipe, write};
+    let (read, writer) = pipe().map_err(|_| unavailable())?;
+    let count = write(&writer, bytes).map_err(|_| unavailable())?;
+    if count != bytes.len() {
+        return Err(unavailable());
+    }
+    drop(writer);
+    inherit(&read)?;
+    Ok(read)
+}
+
 #[cfg(target_os = "linux")]
 fn network_filter() -> Result<std::os::fd::OwnedFd, Failure> {
-    use nix::{
-        fcntl::{FcntlArg, FdFlag, fcntl},
-        unistd::{pipe, write},
-    };
     // Classic BPF over seccomp_data: reject foreign syscall architectures and
     // the x32 ABI, then deny socket/socketpair with EPERM. No application FFI.
     #[cfg(target_arch = "x86_64")]
@@ -424,14 +499,7 @@ fn network_filter() -> Result<std::os::fd::OwnedFd, Failure> {
             bytes.extend_from_slice(&[yes, no]);
             bytes.extend_from_slice(&value.to_ne_bytes());
         }
-        let (read, writer) = pipe().map_err(|_| unavailable())?;
-        let count = write(&writer, &bytes).map_err(|_| unavailable())?;
-        if count != bytes.len() {
-            return Err(unavailable());
-        }
-        drop(writer);
-        fcntl(&read, FcntlArg::F_SETFD(FdFlag::empty())).map_err(|_| unavailable())?;
-        Ok(read)
+        data_pipe(&bytes)
     }
 }
 

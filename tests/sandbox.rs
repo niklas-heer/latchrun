@@ -306,6 +306,48 @@ fn sandbox_allowed_network_can_verify_system_certificates() {
     }
 }
 
+// Tools such as `ssh` refuse to run for a user ID without an account entry.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_provides_only_the_current_account() {
+    use nix::unistd::{User, getgid, getuid};
+
+    let fixture = Fixture::new();
+    let user = User::from_uid(getuid()).unwrap().unwrap();
+    let mut script =
+        String::from("set -eu; id -un; echo \"$HOME\"; cat /etc/passwd; echo --; cat /etc/group; ");
+    if Path::new("/usr/bin/ssh").exists() {
+        script.push_str("/usr/bin/ssh -G latchrun.invalid >/dev/null; ");
+    }
+    script.push_str("echo account-ok");
+    let shell = Path::new("/bin/sh");
+    for network in ["deny", "allow"] {
+        success(&fixture.start(
+            network,
+            shell,
+            &["-c", &script],
+            &json!({"enabled":true,"network":network}),
+        ));
+        let output = fixture.execute(network, shell, &["-c", &script]);
+        if unavailable_is_expected(&output) {
+            return;
+        }
+        success(&output);
+        let text = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        let home = user.dir.to_str().unwrap();
+        assert_eq!(lines[0], user.name);
+        assert_eq!(lines[1], home);
+        assert_eq!(
+            lines[2],
+            format!("{}:x:{}:{}::{home}:/bin/sh", user.name, getuid(), getgid())
+        );
+        assert_eq!(lines[3], "--", "only one account: {text}");
+        assert!(lines[4].ends_with(&format!(":x:{}:", getgid())));
+        assert_eq!(lines[5], "account-ok");
+    }
+}
+
 // Certificate stores and the resolver configuration are often links into
 // directories that differ between distributions.
 #[cfg(target_os = "linux")]
