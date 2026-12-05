@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 use crate::{
     analytics::{ActivityRecord, Analytics, OperationRecord},
+    clock::Moment,
     execution,
     protocol::{
         Failure, InputMode, Origin, Profile, Request, Response, SessionGrant, random_id,
@@ -42,7 +43,7 @@ struct Session {
     id: String,
     name: String,
     profile: Profile,
-    started: Instant,
+    started: Moment,
     created_at: u64,
     status: &'static str,
     cache: Cache,
@@ -51,7 +52,7 @@ struct Session {
 #[derive(Default)]
 struct Cache {
     values: Option<BTreeMap<String, Vec<u8>>>,
-    fetched: Option<Instant>,
+    fetched: Option<Moment>,
     fetched_at: Option<u64>,
     generation: u64,
 }
@@ -171,25 +172,23 @@ impl State {
         self.record(status, Some(id), None);
     }
 
-    fn expire(&mut self, now: Instant) {
+    fn expire(&mut self, now: Moment) {
         for session in self.sessions.values_mut() {
             if session.cache.fetched.is_some_and(|at| {
-                now.saturating_duration_since(at)
-                    >= Duration::from_secs(session.profile.cache_ttl_seconds)
+                now.since(at) >= Duration::from_secs(session.profile.cache_ttl_seconds)
             }) {
                 session.cache.clear();
             }
         }
-        // The monotonic clock can stop while the machine sleeps, so an unattended
-        // session also honors the wall-clock deadline it reported when granted.
+        // Lifetimes count time asleep. An unattended session, which may live for
+        // a day, also honors the wall-clock deadline it reported when granted.
         let wall_clock = timestamp();
         let expired: Vec<String> = self
             .sessions
             .values()
             .filter(|s| {
                 s.status == "active"
-                    && (now.saturating_duration_since(s.started)
-                        >= Duration::from_secs(s.profile.ttl_seconds)
+                    && (now.since(s.started) >= Duration::from_secs(s.profile.ttl_seconds)
                         || (s.profile.grant.unattended
                             && wall_clock >= s.created_at.saturating_add(s.profile.ttl_seconds)))
             })
@@ -234,7 +233,7 @@ impl State {
             id: id.clone(),
             name,
             profile,
-            started: Instant::now(),
+            started: Moment::now(),
             created_at: timestamp(),
             status: "active",
             cache: Cache::default(),
@@ -526,7 +525,7 @@ impl State {
                         ttl_seconds: session.ttl_seconds,
                         ..Profile::default()
                     },
-                    started: Instant::now(),
+                    started: Moment::now(),
                     created_at: session.created_at,
                     status: match session.status.as_str() {
                         "stopped" => "stopped",
@@ -596,7 +595,7 @@ impl State {
         let widened = profile.grant != SessionGrant::default();
         entry.profile = profile;
         entry.status = "active";
-        entry.started = Instant::now();
+        entry.started = Moment::now();
         entry.created_at = timestamp();
         entry.cache.clear();
         self.record("resumed", Some(&id), None);
@@ -692,7 +691,7 @@ impl State {
         generation: u64,
         credentials: BTreeMap<String, Vec<u8>>,
     ) {
-        self.expire(Instant::now());
+        self.expire(Moment::now());
         if let Some(entry) = self.sessions.get_mut(session)
             && entry.status == "active"
             && entry.cache.generation == generation
@@ -701,7 +700,7 @@ impl State {
             && credentials.values().map(Vec::len).sum::<usize>() <= 65_536
         {
             entry.cache.values = Some(credentials);
-            entry.cache.fetched = Some(Instant::now());
+            entry.cache.fetched = Some(Moment::now());
             entry.cache.fetched_at = Some(timestamp());
             self.record("credentials_cached", Some(session), None);
         }
@@ -709,7 +708,7 @@ impl State {
 }
 
 fn dispatch(state: &mut State, request: Request) -> Result<Value, Failure> {
-    state.expire(Instant::now());
+    state.expire(Moment::now());
     if state.stopping {
         return Err(Failure::new("service_stopping", "The service is stopping."));
     }
@@ -803,7 +802,7 @@ fn launch(
     input: InputMode,
 ) -> Result<(Child, ChildStdout, u64), Failure> {
     let mut state = lock(state);
-    state.expire(Instant::now());
+    state.expire(Moment::now());
     let profile = state
         .sessions
         .get(session)
@@ -926,7 +925,7 @@ fn warm_credentials(state: &Shared, session: &str) -> Result<Value, Failure> {
     let inactive = || Failure::new("session_inactive", "Session is stopped or expired.");
     let (id, worker, generation) = {
         let mut state = lock(state);
-        state.expire(Instant::now());
+        state.expire(Moment::now());
         let id = state.session_id(session)?;
         let entry = state
             .sessions
@@ -972,7 +971,7 @@ fn warm_credentials(state: &Shared, session: &str) -> Result<Value, Failure> {
     let _ = child.wait();
     outcome?;
     let mut state = lock(state);
-    state.expire(Instant::now());
+    state.expire(Moment::now());
     if state
         .sessions
         .get(&id)
@@ -1045,7 +1044,7 @@ fn handle(state: &Shared, mut stream: UnixStream) {
     {
         let reserved = normalize_executable(&mut argv).and_then(|()| {
             let mut state = lock(state);
-            state.expire(Instant::now());
+            state.expire(Moment::now());
             state.reserve(&session, &operation, &argv, origin)
         });
         match reserved {
@@ -1190,7 +1189,7 @@ pub fn serve(runtime: &Path, data: &Path) -> Result<(), Failure> {
         {
             let mut state = lock(&state);
             let sequence = state.sequence;
-            state.expire(Instant::now());
+            state.expire(Moment::now());
             if stopping.load(Ordering::Relaxed) {
                 state.shutdown();
             }
@@ -1257,7 +1256,7 @@ mod tests {
     use super::*;
     use crate::protocol::{CommandRule, Provider};
 
-    fn fixture(started: Instant) -> Result<(State, Vec<String>), Failure> {
+    fn fixture(started: Moment) -> Result<(State, Vec<String>), Failure> {
         let executable = fs::canonicalize("/bin/echo")?;
         let argv = vec![executable.to_string_lossy().into_owned()];
         let profile = Profile {
@@ -1293,16 +1292,16 @@ mod tests {
 
     #[test]
     fn reserved_ids_survive_outcomes_and_expiry() -> Result<(), Failure> {
-        let now = Instant::now();
+        let now = Moment::now();
         let (mut state, argv) = fixture(now)?;
         state.reserve("work", "operation", &argv, Origin::Cli)?;
         state.finish("operation", "unknown", None);
         assert!(
             matches!(state.reserve("work", "operation", &argv, Origin::Cli), Err(error) if error.code == "duplicate_operation")
         );
-        state.expire(now + Duration::from_secs(9));
+        state.expire(now.after(Duration::from_secs(9)));
         assert_eq!(state.session_view("session")["status"], "active");
-        state.expire(now + Duration::from_secs(10));
+        state.expire(now.after(Duration::from_secs(10)));
         assert_eq!(state.session_view("session")["status"], "expired");
         assert!(
             matches!(state.reserve("work", "new-operation", &argv, Origin::Cli), Err(error) if error.code == "session_inactive")
@@ -1315,9 +1314,32 @@ mod tests {
     }
 
     #[test]
+    fn cached_credentials_expire_on_the_access_after_their_lifetime() -> Result<(), Failure> {
+        let now = Moment::now();
+        let (mut state, _) = fixture(now)?;
+        if let Some(session) = state.sessions.get_mut("session") {
+            session.profile.cache_ttl_seconds = 5;
+            session.cache.values = Some(BTreeMap::from([("TOKEN".into(), b"fake".to_vec())]));
+            session.cache.fetched = Some(now);
+        }
+        let cached = |state: &State| {
+            state
+                .sessions
+                .get("session")
+                .is_some_and(|session| session.cache.values.is_some())
+        };
+        state.expire(now.after(Duration::from_secs(4)));
+        assert!(cached(&state));
+        // One access after a long sleep is enough; nothing has to tick meanwhile.
+        state.expire(now.after(Duration::from_secs(5)));
+        assert!(!cached(&state));
+        Ok(())
+    }
+
+    #[test]
     fn unattended_sessions_also_expire_by_wall_clock() -> Result<(), Failure> {
-        // A monotonic clock that stopped during machine sleep must not extend the grant.
-        let now = Instant::now();
+        // The wall-clock deadline applies even if no elapsed time was observed.
+        let now = Moment::now();
         let (mut attended, _) = fixture(now)?;
         attended.expire(now);
         assert_eq!(attended.session_view("session")["status"], "active");
@@ -1333,7 +1355,7 @@ mod tests {
 
     #[test]
     fn stop_between_acceptance_and_spawn_denies_execution() -> Result<(), Failure> {
-        let (mut state, argv) = fixture(Instant::now())?;
+        let (mut state, argv) = fixture(Moment::now())?;
         state.reserve("work", "operation", &argv, Origin::Cli)?;
         state.stop_session("session", "stopped");
         let state = Arc::new(Mutex::new(state));
@@ -1345,7 +1367,7 @@ mod tests {
 
     #[test]
     fn full_operation_ledger_fits_ipc_and_never_evicts_ids() -> Result<(), Failure> {
-        let (mut state, argv) = fixture(Instant::now())?;
+        let (mut state, argv) = fixture(Moment::now())?;
         for number in 0..MAX_OPERATIONS {
             let operation = format!("{number:064}");
             state.reserve("work", &operation, &argv, Origin::Cli)?;
@@ -1374,7 +1396,7 @@ mod tests {
     fn seeded_lifecycle_sequences_preserve_operation_identity() -> Result<(), Failure> {
         // Exercise production transitions with deterministic time and fault outcomes.
         for seed in [1_u64, 7, 42, 2026] {
-            let now = Instant::now();
+            let now = Moment::now();
             let (mut state, argv) = fixture(now)?;
             let mut rng = seed;
             let mut expired = false;
@@ -1386,7 +1408,7 @@ mod tests {
                     0 => state.finish(&operation, "unknown", None),
                     1 => state.finish(&operation, "succeeded", Some(0)),
                     2 if step > 100 => {
-                        state.expire(now + Duration::from_secs(10));
+                        state.expire(now.after(Duration::from_secs(10)));
                         expired = true;
                     }
                     _ => {

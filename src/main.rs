@@ -1,6 +1,7 @@
 mod agent;
 mod analytics;
 mod client;
+mod clock;
 mod dashboard;
 mod execution;
 mod git_credentials;

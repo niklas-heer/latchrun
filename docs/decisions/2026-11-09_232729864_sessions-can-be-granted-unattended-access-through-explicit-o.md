@@ -39,6 +39,8 @@ Resolved credentials stay in the service's memory for the whole grant, and locki
 
 Unattended sessions also expire by wall clock, because the monotonic clock can stop during machine sleep and must not extend a grant past the deadline reported to the operator. Attended sessions keep the monotonic-only behavior.
 
+Amended in part by: [Session and cache lifetimes count time asleep](2026-12-05_155137894_session-and-cache-lifetimes-count-time-asleep.md); every lifetime now uses a clock that keeps counting during sleep.
+
 Agents can still clear the cache with `latchrun_refresh`, after which the next lookup needs the provider again. SSH agent signatures are not cached and follow the agent's own approval policy. Service restarts do not restore a grant; `session resume` requires the options again.
 
 Automated coverage uses the public CLI with file and fake providers. A live 1Password prompt at session start was not exercised by those tests.

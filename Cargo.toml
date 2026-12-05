@@ -9,7 +9,7 @@ repository = "https://github.com/niklas-heer/latchrun"
 publish = false
 
 [dependencies]
-nix = { version = "0.31", default-features = false, features = ["signal", "process", "user", "fs", "resource", "term"] }
+nix = { version = "0.31", default-features = false, features = ["signal", "process", "user", "fs", "resource", "term", "time"] }
 portable-pty = "0.9"
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
 terminal_size = "0.4"

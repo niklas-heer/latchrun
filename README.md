@@ -160,7 +160,7 @@ Understand what this gives up. The resolved credentials stay in the service's me
 
 It does not cover everything a night of work may need:
 
-- The machine has to stay awake for commands to run. Unattended sessions expire by wall clock, so sleep does not extend them.
+- The machine has to stay awake for commands to run. Time asleep counts toward every session and credential cache lifetime, and unattended sessions also expire by wall clock, so sleep does not extend them.
 - SSH signatures through `ssh_auth_sock` are not cached and follow the SSH agent's own approval policy.
 - `timeout_seconds` still limits each command, so raise it in the profile for long builds.
 - `session refresh`, including the `latchrun_refresh` agent tool, clears the cache, and the next lookup needs the provider again.
