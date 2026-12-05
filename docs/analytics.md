@@ -29,7 +29,7 @@ The JSON response contains `totals`, `latency`, `cache`, `timeline`, `agents` an
 
 ## Storage and lifecycle
 
-The default data directory is `$XDG_CONFIG_HOME/latchrun` when XDG_CONFIG_HOME is set, otherwise the OS account's `~/.config/latchrun`. A set XDG_CONFIG_HOME must be absolute; an invalid relative value is rejected. Select another with `--data-dir PATH` before the command or `LATCHRUN_DATA_DIR`. For isolated/custom runtimes, an explicit `--runtime-dir` or `LATCHRUN_RUNTIME_DIR` also becomes the data directory unless a data override is supplied. `data path` prints the selected directory and `analytics.sqlite3` path without needing the service.
+The default data directory is `$XDG_CONFIG_HOME/latchrun` when XDG_CONFIG_HOME is set and not empty, otherwise the OS account's `~/.config/latchrun`. A non-empty XDG_CONFIG_HOME must be absolute; a relative value is rejected. Select another with `--data-dir PATH` before the command or `LATCHRUN_DATA_DIR`. For isolated/custom runtimes, an explicit `--runtime-dir` or `LATCHRUN_RUNTIME_DIR` also becomes the data directory unless a data override is supplied. `data path` prints the selected directory and `analytics.sqlite3` path without needing the service.
 
 ```sh
 latchrun --runtime-dir /absolute/private/runtime --data-dir /absolute/private/data service start

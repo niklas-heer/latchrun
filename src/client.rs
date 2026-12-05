@@ -44,6 +44,16 @@ pub fn main_cli() -> Result<i32, Failure> {
             data = Some(path);
         }
     }
+    // Help and version must work whatever the environment says about storage.
+    if matches!(
+        args.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        [] | ["--help" | "-h" | "--version" | "-V"]
+    ) {
+        return Ok(print_about(&args));
+    }
     let data = data.map_or_else(|| runtime.clone().map_or_else(default_data_dir, Ok), Ok)?;
     if !data.is_absolute() {
         return Err(usage());
@@ -54,7 +64,8 @@ pub fn main_cli() -> Result<i32, Failure> {
 }
 
 fn default_data_dir() -> Result<PathBuf, Failure> {
-    if let Some(path) = env::var_os("XDG_CONFIG_HOME") {
+    // The XDG base directory specification treats an empty value as unset.
+    if let Some(path) = env::var_os("XDG_CONFIG_HOME").filter(|path| !path.is_empty()) {
         let path = PathBuf::from(path);
         if !path.is_absolute() {
             return Err(usage());
@@ -67,6 +78,15 @@ fn default_data_dir() -> Result<PathBuf, Failure> {
     Ok(user.dir.join(".config/latchrun"))
 }
 
+fn print_about(args: &[String]) -> i32 {
+    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        println!("latchrun {}", env!("CARGO_PKG_VERSION"));
+    } else {
+        print_help();
+    }
+    0
+}
+
 fn dispatch_cli(runtime: &Path, data: &Path, args: &[String]) -> Result<i32, Failure> {
     if let Some(result) = statistics_cli(runtime, data, args) {
         return result;
@@ -77,14 +97,6 @@ fn dispatch_cli(runtime: &Path, data: &Path, args: &[String]) -> Result<i32, Fai
         .collect::<Vec<_>>()
         .as_slice()
     {
-        [] | ["--help" | "-h"] => {
-            print_help();
-            Ok(0)
-        }
-        ["--version" | "-V"] => {
-            println!("latchrun {}", env!("CARGO_PKG_VERSION"));
-            Ok(0)
-        }
         ["service", "serve"] => {
             prepare_runtime(runtime)?;
             crate::service::serve(runtime, data)?;

@@ -107,6 +107,36 @@ fn data_location_is_explicit_and_path_inspection_creates_nothing() {
 }
 
 #[test]
+fn empty_config_home_is_unset_and_never_blocks_help_or_version() {
+    let binary = env!("CARGO_BIN_EXE_latchrun");
+    let run = |config: &str, args: &[&str]| {
+        Command::new(binary)
+            .env_clear()
+            .env("XDG_CONFIG_HOME", config)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let unset = Command::new(binary)
+        .env_clear()
+        .args(["data", "path"])
+        .output()
+        .unwrap();
+    let empty = run("", &["data", "path"]);
+    assert!(unset.status.success() && empty.status.success());
+    assert_eq!(empty.stdout, unset.stdout);
+    // A relative value is still refused where storage matters.
+    assert!(!run("relative", &["data", "path"]).status.success());
+    for config in ["", "relative"] {
+        for args in [&["--version"][..], &["-V"], &["--help"], &["-h"], &[]] {
+            let output = run(config, args);
+            assert!(output.status.success(), "{config:?} {args:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("latchrun"));
+        }
+    }
+}
+
+#[test]
 fn background_service_uses_private_custom_storage_and_protects_it_from_children() {
     let fixture = Fixture::new();
     fixture.ok(&["service", "start"]);
