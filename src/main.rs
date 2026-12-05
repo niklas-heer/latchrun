@@ -12,6 +12,7 @@ mod providers;
 mod sandbox;
 mod service;
 mod terminal;
+mod worktree;
 
 use std::{env, process::ExitCode};
 

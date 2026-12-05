@@ -271,6 +271,7 @@ fn invoke(runtime: &Path, params: &Value) -> Result<Value, Failure> {
                     input: InputMode::Null,
                     origin: Origin::Mcp,
                     status_only: false,
+                    working_dir: None,
                 },
             );
         }

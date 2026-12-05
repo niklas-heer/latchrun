@@ -540,6 +540,7 @@ fn run(runtime: &Path, session: &str, arguments: &[&str]) -> Result<i32, Failure
             input,
             origin: Origin::Cli,
             status_only: false,
+            working_dir: None,
         },
         Some(["--shell", script]) => Request::Shell {
             session: session.into(),

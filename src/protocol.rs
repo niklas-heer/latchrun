@@ -167,7 +167,13 @@ pub struct Profile {
     pub git_https: Option<GitHttps>,
     #[serde(default)]
     pub grant: SessionGrant,
+    /// Directories below which a run may select a worktree of the project's
+    /// repository as its working directory. Empty allows none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_worktree_roots: Vec<PathBuf>,
 }
+
+const MAX_WORKTREE_ROOTS: usize = 16;
 
 const fn default_ttl() -> u64 {
     3600
@@ -261,6 +267,7 @@ impl Profile {
             validate_args(&shell.args)?;
         }
         self.validate_environment()?;
+        self.validate_worktree_roots()?;
         if let Some(path) = &mut self.ssh_auth_sock {
             *path = canonical_absolute(path)?;
             if !fs::metadata(path)?.file_type().is_socket() {
@@ -268,6 +275,21 @@ impl Profile {
             }
         }
         crate::sandbox::validate(&mut self.sandbox, &self.project)?;
+        Ok(())
+    }
+
+    fn validate_worktree_roots(&mut self) -> Result<(), Failure> {
+        if self.allowed_worktree_roots.len() > MAX_WORKTREE_ROOTS {
+            return Err(invalid_profile());
+        }
+        for root in &mut self.allowed_worktree_roots {
+            *root = canonical_absolute(root)?;
+            if !root.is_dir() || root == Path::new("/") {
+                return Err(invalid_profile());
+            }
+        }
+        self.allowed_worktree_roots.sort();
+        self.allowed_worktree_roots.dedup();
         Ok(())
     }
 
@@ -435,6 +457,10 @@ pub enum Request {
         /// Discard the command's output inside Latchrun; reply with its status only.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         status_only: bool,
+        /// Run in this worktree of the project's repository instead of the
+        /// project directory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        working_dir: Option<PathBuf>,
     },
     Shell {
         session: String,
@@ -703,22 +729,28 @@ mod tests {
     }
 
     #[test]
-    fn status_only_is_optional_and_omitted_by_default() -> Result<(), Failure> {
-        // A service from before this field rejects unknown ones, so a client
-        // must not send it unless it uses it. Older frames must still parse.
+    fn newer_run_fields_are_optional_and_omitted_by_default() -> Result<(), Failure> {
+        // A service from before these fields rejects unknown ones, so a client
+        // must not send them unless it uses them. Older frames must still parse.
         let older = br#"{"type":"run","session":"work","operation":"op","argv":["/bin/echo"]}"#;
         let request = read_frame::<_, Request>(&mut [&older[..], b"\n"].concat().as_slice())?;
         assert!(matches!(
             &request,
             Request::Run {
                 status_only: false,
+                working_dir: None,
                 ..
             }
         ));
         let mut frame = Vec::new();
         write_frame(&mut frame, &request)?;
+        let mut profile = profile()?;
+        profile.validate()?;
+        write_frame(&mut frame, &profile)?;
         let text = String::from_utf8_lossy(&frame);
-        assert!(!text.contains("status_only"));
+        for name in ["status_only", "working_dir", "allowed_worktree_roots"] {
+            assert!(!text.contains(name), "{name}");
+        }
         Ok(())
     }
 }

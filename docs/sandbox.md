@@ -22,6 +22,14 @@ The limits are 64 readable paths, 32 writable paths, and 128 protected paths, in
 
 `network` defaults to `deny`. Denial includes host loopback TCP and filesystem Unix sockets, including sockets within granted directories. An SSH agent socket requires `network: "allow"`. That setting grants general network access, not host or port filtering. Remote authorization remains the responsibility of the credential and remote service. Do not grant directories containing privileged Unix sockets casually when allowing network access.
 
+## Worktrees
+
+A run can [select a worktree](../README.md#status-only-runs-and-worktrees) of the project's repository as its working directory. The sandbox then also makes that worktree and the repository's shared Git directory readable. The project stays readable. Other worktrees stay hidden unless something else grants them.
+
+Selecting a worktree grants no writes. Only `write_paths` do, and they do not carry over from the project to the worktree. To let a command write to its worktree, list a directory that contains it, such as the worktree root. That grant covers every worktree below it. Git commands that change the repository, such as `git commit`, also need the shared Git directory (usually `<project>/.git`) in `write_paths`. A writable Git directory lets the command change hooks and configuration that later run outside the sandbox.
+
+Protected paths inside the project's checkout also protect the same relative path in the selected worktree. For example, protecting `<project>/.env` also masks `<worktree>/.env` if it exists when the command starts. The shared Git directory contains metadata for every worktree, so files a tool keeps there are readable from any of them.
+
 ## macOS
 
 Latchrun invokes the system `/usr/bin/sandbox-exec` with a generated Seatbelt profile. It starts from deny-default, grants process/runtime bootstrap operations and selected OS runtime reads, then adds project/path grants. Protected paths explicitly deny reading, writing, executable mapping, and outgoing Unix-socket connections, including through symlinks. Filesystem metadata outside readable roots can be inspected; file contents cannot. Network operations remain denied unless enabled.

@@ -3,6 +3,7 @@ use crate::{
     image,
     protocol::{Failure, InputMode, Profile, Response, read_frame, write_frame},
     providers::{self, Credentials, SECRET_LIMIT},
+    worktree::Workspace,
 };
 use nix::{
     sys::{
@@ -64,6 +65,8 @@ pub struct Invocation {
     pub input: InputMode,
     /// Drain and discard the command's output inside the guardian.
     pub status_only: bool,
+    /// Runs in the profile's project directory when absent.
+    pub workspace: Option<Workspace>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,6 +80,11 @@ struct WorkerSpec {
 struct PtySpec {
     profile: Profile,
     argv: Vec<String>,
+    workspace: Option<Workspace>,
+}
+
+fn working_directory<'a>(profile: &'a Profile, workspace: Option<&'a Workspace>) -> &'a Path {
+    workspace.map_or(&profile.project, |workspace| &workspace.directory)
 }
 
 pub fn spawn(
@@ -277,9 +285,10 @@ impl Supervisor {
             CommandBuilder::new(image::helper_executable().map_err(|_| worker_failure())?);
         builder.arg("__ptyexec");
         builder.env_clear();
-        builder.cwd(&spec.profile.project);
+        let directory = working_directory(&spec.profile, spec.invocation.workspace.as_ref());
+        builder.cwd(directory);
         let mut environment = Command::new("unused");
-        configure_environment(&mut environment, &spec.profile, credentials);
+        configure_environment(&mut environment, &spec.profile, directory, credentials);
         for (name, value) in environment.get_envs() {
             if let Some(value) = value {
                 builder.env(name, value);
@@ -295,6 +304,7 @@ impl Supervisor {
         let payload = serde_json::to_string(&PtySpec {
             profile: spec.profile.clone(),
             argv: spec.invocation.argv.clone(),
+            workspace: spec.invocation.workspace.clone(),
         })
         .map_err(|_| worker_failure())?;
         if payload.len() > 65_536 {
@@ -651,14 +661,19 @@ pub fn account_environment() -> Vec<(&'static str, OsString)> {
         .unwrap_or_default()
 }
 
-fn configure_environment(command: &mut Command, profile: &Profile, credentials: &Credentials) {
+fn configure_environment(
+    command: &mut Command,
+    profile: &Profile,
+    directory: &Path,
+    credentials: &Credentials,
+) {
     command
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LANG", "C")
         .envs(account_environment())
         .envs(&profile.environment)
-        .current_dir(&profile.project);
+        .current_dir(directory);
     for (name, value) in credentials {
         command.env(name, OsStr::from_bytes(value));
     }
@@ -679,8 +694,14 @@ pub fn pty_exec_main() -> Result<(), Failure> {
         credentials.insert(name.clone(), value.into_vec());
     }
     providers::validate(&spec.profile, &credentials)?;
-    let mut prepared = crate::sandbox::prepare_terminal(&spec.profile, &spec.argv)?;
-    configure_environment(&mut prepared.command, &spec.profile, &credentials);
+    let workspace = spec.workspace.as_ref();
+    let mut prepared = crate::sandbox::prepare_terminal(&spec.profile, &spec.argv, workspace)?;
+    configure_environment(
+        &mut prepared.command,
+        &spec.profile,
+        working_directory(&spec.profile, workspace),
+        &credentials,
+    );
     prepared.command.env(
         "TERM",
         spec.profile
@@ -712,6 +733,9 @@ fn execute(spec: &mut WorkerSpec, supervisor: &Supervisor) -> Result<i32, Failur
         return Ok(0);
     }
     let invocation = &spec.invocation;
+    if let Some(workspace) = &invocation.workspace {
+        workspace.verify(&spec.profile)?;
+    }
     let mut patterns: Vec<Vec<u8>> = credentials.values().cloned().collect();
     if matches!(invocation.input, InputMode::Tty) {
         for value in credentials.values().filter(|value| value.contains(&b'\n')) {
@@ -737,8 +761,14 @@ fn execute(spec: &mut WorkerSpec, supervisor: &Supervisor) -> Result<i32, Failur
         pump(reader, "stdout", sink, sender.clone())?;
         child
     } else {
-        let mut prepared = crate::sandbox::prepare(&spec.profile, &invocation.argv)?;
-        configure_environment(&mut prepared.command, &spec.profile, &credentials);
+        let workspace = invocation.workspace.as_ref();
+        let mut prepared = crate::sandbox::prepare(&spec.profile, &invocation.argv, workspace)?;
+        configure_environment(
+            &mut prepared.command,
+            &spec.profile,
+            working_directory(&spec.profile, workspace),
+            &credentials,
+        );
         if spec.profile.git_https.is_some() {
             crate::git_credentials::configure(&mut prepared.command, &spec.profile, getpid())?;
         }

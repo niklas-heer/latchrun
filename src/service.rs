@@ -30,6 +30,7 @@ use crate::{
         Failure, Origin, Profile, Request, Response, SessionGrant, random_id, read_frame,
         validate_id, write_frame,
     },
+    worktree::{self, Workspace},
 };
 
 const MAX_SESSIONS: usize = 128;
@@ -248,13 +249,13 @@ impl State {
         Ok(self.session_view(&id))
     }
 
-    fn reserve(
-        &mut self,
+    /// Whether a new operation may run `argv` now, without reserving anything.
+    fn admissible(
+        &self,
         session: &str,
         operation: &str,
         argv: &[String],
-        origin: Origin,
-    ) -> Result<String, Failure> {
+    ) -> Result<(String, &Session), Failure> {
         validate_id(operation)?;
         let id = self.session_id(session)?;
         if self.used_operations.contains(operation) {
@@ -274,6 +275,17 @@ impl State {
             ));
         }
         profile.profile.authorize(argv)?;
+        Ok((id, profile))
+    }
+
+    fn reserve(
+        &mut self,
+        session: &str,
+        operation: &str,
+        argv: &[String],
+        origin: Origin,
+    ) -> Result<String, Failure> {
+        let (id, profile) = self.admissible(session, operation, argv)?;
         if self.used_operations.len() >= 65_536
             || self.operations.len() >= MAX_OPERATIONS
             || self.operations.values().filter(|op| op.active()).count() >= MAX_RUNNING
@@ -798,6 +810,61 @@ fn send(stream: &mut Option<UnixStream>, response: &Response) {
     }
 }
 
+/// Admits a requested working directory. Git runs outside the state lock.
+fn admit_workspace(
+    state: &Shared,
+    session: &str,
+    operation: &str,
+    argv: &[String],
+    requested: &Path,
+) -> Result<(Profile, Workspace), Failure> {
+    let profile = {
+        let mut state = lock(state);
+        state.expire(Moment::now());
+        state
+            .admissible(session, operation, argv)?
+            .1
+            .profile
+            .clone()
+    };
+    let workspace = worktree::admit(&profile, requested)?;
+    Ok((profile, workspace))
+}
+
+/// Checks a run and reserves its operation ID. Nothing is reserved on refusal.
+fn admit_run(
+    state: &Shared,
+    session: &str,
+    operation: &str,
+    invocation: &mut Invocation,
+    working_dir: Option<&Path>,
+    origin: Origin,
+) -> Result<String, Failure> {
+    normalize_executable(&mut invocation.argv)?;
+    let argv = &invocation.argv;
+    let admitted = working_dir
+        .map(|requested| admit_workspace(state, session, operation, argv, requested))
+        .transpose()?;
+    let mut state = lock(state);
+    state.expire(Moment::now());
+    if let Some((checked, _)) = &admitted {
+        // The session may have been resumed with another profile meanwhile.
+        let current = &state.admissible(session, operation, argv)?.1.profile;
+        if current.project != checked.project
+            || current.allowed_worktree_roots != checked.allowed_worktree_roots
+        {
+            return Err(Failure::new(
+                "policy_denied",
+                "The session profile changed while the working directory was checked.",
+            ));
+        }
+    }
+    let id = state.reserve(session, operation, argv, origin)?;
+    drop(state);
+    invocation.workspace = admitted.map(|(_, workspace)| workspace);
+    Ok(id)
+}
+
 fn launch(
     state: &Shared,
     session: &str,
@@ -1027,6 +1094,7 @@ fn handle(state: &Shared, mut stream: UnixStream) {
                     input,
                     origin: Origin::Cli,
                     status_only: false,
+                    working_dir: None,
                 },
                 Err(error) => {
                     let mut state = lock(state);
@@ -1042,22 +1110,27 @@ fn handle(state: &Shared, mut stream: UnixStream) {
     if let Request::Run {
         session,
         operation,
-        mut argv,
+        argv,
         input,
         origin,
         status_only,
+        working_dir,
     } = request
     {
-        let reserved = normalize_executable(&mut argv).and_then(|()| {
-            let mut state = lock(state);
-            state.expire(Moment::now());
-            state.reserve(&session, &operation, &argv, origin)
-        });
-        let invocation = Invocation {
+        let mut invocation = Invocation {
             argv,
             input,
             status_only,
+            workspace: None,
         };
+        let reserved = admit_run(
+            state,
+            &session,
+            &operation,
+            &mut invocation,
+            working_dir.as_deref(),
+            origin,
+        );
         match reserved {
             Ok(id) => run_operation(state, Some(stream), &id, &operation, &invocation),
             Err(error) => {

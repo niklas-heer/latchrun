@@ -115,7 +115,7 @@ Profiles are JSON snapshots loaded at session creation or explicit resume. Editi
 }
 ```
 
-An executable must be an existing absolute executable. Its canonical path and **every argument** must match one complete command rule. The working directory is the canonical project directory. There is no prefix matching, implicit shell evaluation, caller-selected working directory, or ambient environment inheritance. Executable contents, scripts, hooks and configuration are not pinned; approve their behavior as well as their names.
+An executable must be an existing absolute executable. Its canonical path and **every argument** must match one complete command rule. The working directory is the canonical project directory, unless a socket client [selects an admitted worktree](#status-only-runs-and-worktrees). There is no prefix matching, implicit shell evaluation or ambient environment inheritance. Executable contents, scripts, hooks and configuration are not pinned; approve their behavior as well as their names.
 
 Children receive `HOME`, `USER` and `LOGNAME` from the current OS account, `PATH=/usr/bin:/bin`, `LANG=C`, the profile's explicit non-secret `environment`, declared credentials, and an optional approved `ssh_auth_sock`. The account values come from the account database, never from the caller's environment; they are fixed by Latchrun, cannot be declared by a profile, and are absent when the account has no entry. `inspect` lists them as fixed variables. The home path does not grant additional filesystem access under the optional sandbox. `expose_environment` selects only declared non-secret values to show in inspection and the dashboard; it cannot expose credential values. Environment names use uppercase ASCII letters, digits and underscores. Loader, shell-control and internal control names are reserved, and secret/non-secret declarations cannot overlap. Do not put real secrets in profiles, arguments, names, paths or operation IDs.
 
@@ -187,19 +187,36 @@ Bash, Zsh and Fish are covered as caller shells and configured child shells, inc
 
 Exact known secret values are redacted across read boundaries, including terminal newline conversion. Encoded or partial secrets, values split between stdout and stderr, and other credentials discovered by a child are outside that safeguard. No command output is retained in history.
 
-## Status-only runs
+## Status-only runs and worktrees
 
-Tools that coordinate agents can talk to the service socket directly. A `run` request accepts an optional field that the CLI and the MCP adapter do not set.
+Tools that coordinate agents can talk to the service socket directly. A `run` request accepts two optional fields. The CLI and the MCP adapter do not set them.
 
 ```json
 {"type": "run", "session": "work", "operation": "op-1",
  "argv": ["/usr/bin/make", "test"], "input": "null", "origin": "mcp",
- "status_only": true}
+ "status_only": true,
+ "working_dir": "/home/example/worktrees/attempt-1"}
 ```
 
 **`status_only`** discards the command's output inside Latchrun. The service replies with `accepted` and then `finished` with the exit code, or with `error`. It never sends an `output` frame, so the caller never receives anything the command printed, including a secret in a transformed form that redaction would miss. Latchrun still reads the pipes to the end, so the command behaves as in any other run.
 
-A service older than this field rejects a request that uses it with `invalid_request` and runs nothing.
+**`working_dir`** runs the command in another worktree of the project's Git repository. The operator must first list the directories that may contain such worktrees in the profile:
+
+```json
+{"allowed_worktree_roots": ["/home/example/worktrees"]}
+```
+
+Roots must exist when the session starts, and must keep existing while it runs. A profile can list up to 16, and `/` is not allowed. Latchrun admits a `working_dir` only if all of these hold:
+
+- The profile lists at least one root.
+- The path is absolute and names an existing directory. After resolving symlinks, it is strictly inside a root.
+- The worktree that contains it also starts strictly inside that root.
+- `git rev-parse --git-common-dir` gives the same directory there as in the profile's `project`.
+- The repository itself records the worktree, as `git worktree add` does. A hand-written `.git` file is not enough.
+
+A refused request fails with `policy_denied`, runs nothing and does not use up the operation ID. Latchrun checks again just before it starts the command, after any credential prompt. Command rules, credentials and timeouts are those of the session. The worktree's files are whatever its owner put there, so approving a command such as `make` means trusting every admitted worktree. This needs Git 2.31 or newer in `/usr/bin`, `/bin`, `/usr/local/bin`, `/opt/homebrew/bin` or `/run/current-system/sw/bin`. For how the sandbox treats a worktree, see [the sandbox guide](docs/sandbox.md#worktrees).
+
+A service older than these fields rejects a request that uses them with `invalid_request` and runs nothing.
 
 ## Sandbox and workflow recipes
 

@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
 use std::fmt::Write as _;
 
-use crate::protocol::{Failure, Profile};
+use crate::{
+    protocol::{Failure, Profile},
+    worktree::Workspace,
+};
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -120,18 +123,69 @@ fn unavailable() -> Failure {
     )
 }
 
-pub fn prepare(profile: &Profile, argv: &[String]) -> Result<PreparedCommand, Failure> {
-    prepare_command(profile, argv, false)
+/// The command runs in the profile's project directory unless an admitted
+/// workspace is given. The caller sets the working directory of the process.
+pub fn prepare(
+    profile: &Profile,
+    argv: &[String],
+    workspace: Option<&Workspace>,
+) -> Result<PreparedCommand, Failure> {
+    prepare_command(profile, argv, workspace, false)
 }
 
 /// The caller must already own an isolated synthetic controlling terminal.
-pub fn prepare_terminal(profile: &Profile, argv: &[String]) -> Result<PreparedCommand, Failure> {
-    prepare_command(profile, argv, true)
+pub fn prepare_terminal(
+    profile: &Profile,
+    argv: &[String],
+    workspace: Option<&Workspace>,
+) -> Result<PreparedCommand, Failure> {
+    prepare_command(profile, argv, workspace, true)
+}
+
+/// The profile's protected paths, plus the counterpart in the workspace of every
+/// protected path inside the project's checkout. Sorted, without nested entries.
+fn protected_paths(
+    profile: &Profile,
+    workspace: Option<&Workspace>,
+) -> Result<Vec<PathBuf>, Failure> {
+    let mut paths = profile.sandbox.protected_paths.clone();
+    if let Some(workspace) = workspace
+        && let Some(project_root) = &workspace.project_root
+    {
+        for path in &profile.sandbox.protected_paths {
+            if let Ok(relative) = path.strip_prefix(project_root)
+                && !relative.as_os_str().is_empty()
+                && let Ok(counterpart) = fs::canonicalize(workspace.root.join(relative))
+            {
+                paths.push(counterpart);
+            }
+        }
+    }
+    if let Some(workspace) = workspace
+        && paths
+            .iter()
+            .any(|path| workspace.directory.starts_with(path))
+    {
+        return Err(Failure::new(
+            "invalid_sandbox",
+            "Protected paths cannot contain the working directory.",
+        ));
+    }
+    paths.sort();
+    paths.dedup();
+    let mut outermost = Vec::<PathBuf>::new();
+    for path in paths {
+        if !outermost.iter().any(|parent| path.starts_with(parent)) {
+            outermost.push(path);
+        }
+    }
+    Ok(outermost)
 }
 
 fn prepare_command(
     profile: &Profile,
     argv: &[String],
+    workspace: Option<&Workspace>,
     terminal: bool,
 ) -> Result<PreparedCommand, Failure> {
     let (program, arguments) = argv.split_first().ok_or_else(invalid)?;
@@ -150,13 +204,14 @@ fn prepare_command(
             "An SSH agent socket requires sandbox network policy allow.",
         ));
     }
-    platform_prepare(profile, argv, terminal)
+    platform_prepare(profile, argv, workspace, terminal)
 }
 
 #[cfg(target_os = "macos")]
 fn platform_prepare(
     profile: &Profile,
     argv: &[String],
+    workspace: Option<&Workspace>,
     terminal: bool,
 ) -> Result<PreparedCommand, Failure> {
     if !Path::new("/usr/bin/sandbox-exec").is_file() {
@@ -195,6 +250,11 @@ fn platform_prepare(
         "file-read* file-map-executable",
         &profile.project,
     )?;
+    if let Some(workspace) = workspace {
+        for path in [&workspace.root, &workspace.common_dir] {
+            allow_path(&mut rules, "file-read* file-map-executable", path)?;
+        }
+    }
     for path in &profile.sandbox.read_paths {
         allow_path(&mut rules, "file-read* file-map-executable", path)?;
     }
@@ -225,7 +285,7 @@ fn platform_prepare(
             &home.join("Library/Keychains"),
         )?;
     }
-    for path in &profile.sandbox.protected_paths {
+    for path in &protected_paths(profile, workspace)? {
         writeln!(
             rules,
             "(deny file-read* file-write* file-map-executable (subpath {quoted}))\n(deny network-outbound (subpath {quoted}))",
@@ -265,6 +325,7 @@ fn sbpl_string(path: &Path) -> Result<String, Failure> {
 fn platform_prepare(
     profile: &Profile,
     argv: &[String],
+    workspace: Option<&Workspace>,
     terminal: bool,
 ) -> Result<PreparedCommand, Failure> {
     use std::os::fd::AsRawFd;
@@ -295,6 +356,13 @@ fn platform_prepare(
         .arg("--ro-bind")
         .arg(&profile.project)
         .arg(&profile.project);
+    // A workspace is readable like the project. It precedes the explicit grants,
+    // so write paths that cover it or the shared Git directory still apply.
+    if let Some(workspace) = workspace {
+        for path in [&workspace.root, &workspace.common_dir] {
+            command.arg("--ro-bind").arg(path).arg(path);
+        }
+    }
     for path in &profile.sandbox.read_paths {
         command.arg("--ro-bind").arg(path).arg(path);
     }
@@ -320,7 +388,7 @@ fn platform_prepare(
     }
     // Masks follow all grants. Mountpoints cannot be removed or renamed by the
     // child, and directory masks are read-only to prevent replacement contents.
-    for path in &profile.sandbox.protected_paths {
+    for path in &protected_paths(profile, workspace)? {
         if path.is_dir() {
             command
                 .arg("--tmpfs")
@@ -341,7 +409,7 @@ fn platform_prepare(
     }
     command
         .arg("--chdir")
-        .arg(&profile.project)
+        .arg(workspace.map_or(&profile.project, |workspace| &workspace.directory))
         .arg("--")
         .args(argv);
     Ok(PreparedCommand {
@@ -518,6 +586,11 @@ fn network_filter() -> Result<std::os::fd::OwnedFd, Failure> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn platform_prepare(_: &Profile, _: &[String], _: bool) -> Result<PreparedCommand, Failure> {
+fn platform_prepare(
+    _: &Profile,
+    _: &[String],
+    _: Option<&Workspace>,
+    _: bool,
+) -> Result<PreparedCommand, Failure> {
     Err(unavailable())
 }
