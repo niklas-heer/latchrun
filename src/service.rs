@@ -24,11 +24,11 @@ use serde_json::{Value, json};
 use crate::{
     analytics::{ActivityRecord, Analytics, OperationRecord},
     clock::Moment,
-    execution,
+    execution::{self, Invocation},
     image::Installed,
     protocol::{
-        Failure, InputMode, Origin, Profile, Request, Response, SessionGrant, random_id,
-        read_frame, validate_id, write_frame,
+        Failure, Origin, Profile, Request, Response, SessionGrant, random_id, read_frame,
+        validate_id, write_frame,
     },
 };
 
@@ -802,8 +802,7 @@ fn launch(
     state: &Shared,
     session: &str,
     operation: &str,
-    argv: &[String],
-    input: InputMode,
+    invocation: &Invocation,
 ) -> Result<(Child, ChildStdout, u64), Failure> {
     let mut state = lock(state);
     state.expire(Moment::now());
@@ -831,7 +830,7 @@ fn launch(
         .get(session)
         .ok_or_else(|| Failure::new("session_inactive", "Session is stopped or expired."))?;
     let generation = profile.cache.generation;
-    let worker = execution::spawn(&profile.profile, argv, profile.cache.values.clone(), input)?;
+    let worker = execution::spawn(&profile.profile, invocation, profile.cache.values.clone())?;
     if let Some(op) = state.operations.get_mut(operation) {
         op.status = "running";
         *lock(&op.control) = Some(worker.control);
@@ -845,10 +844,9 @@ fn run_operation(
     mut stream: Option<UnixStream>,
     session: &str,
     operation: &str,
-    argv: &[String],
-    input: InputMode,
+    invocation: &Invocation,
 ) {
-    let worker = launch(state, session, operation, argv, input);
+    let worker = launch(state, session, operation, invocation);
     let (mut child, output, generation) = match worker {
         Ok(worker) => worker,
         Err(error) => {
@@ -878,6 +876,8 @@ fn run_operation(
                 message: "Invalid worker frame.".into(),
             },
         }) {
+            // The guardian discards output itself; this holds even if it did not.
+            Ok(Response::Output { .. }) if invocation.status_only => {}
             Ok(response @ Response::Output { .. }) => send(&mut stream, &response),
             Ok(Response::Finished { exit_code }) => {
                 lock(state).finish(
@@ -1026,6 +1026,7 @@ fn handle(state: &Shared, mut stream: UnixStream) {
                     argv,
                     input,
                     origin: Origin::Cli,
+                    status_only: false,
                 },
                 Err(error) => {
                     let mut state = lock(state);
@@ -1044,6 +1045,7 @@ fn handle(state: &Shared, mut stream: UnixStream) {
         mut argv,
         input,
         origin,
+        status_only,
     } = request
     {
         let reserved = normalize_executable(&mut argv).and_then(|()| {
@@ -1051,8 +1053,13 @@ fn handle(state: &Shared, mut stream: UnixStream) {
             state.expire(Moment::now());
             state.reserve(&session, &operation, &argv, origin)
         });
+        let invocation = Invocation {
+            argv,
+            input,
+            status_only,
+        };
         match reserved {
-            Ok(id) => run_operation(state, Some(stream), &id, &operation, &argv, input),
+            Ok(id) => run_operation(state, Some(stream), &id, &operation, &invocation),
             Err(error) => {
                 let mut state = lock(state);
                 state.deny(&session, &operation);
@@ -1368,7 +1375,7 @@ mod tests {
         state.stop_session("session", "stopped");
         let state = Arc::new(Mutex::new(state));
         assert!(
-            matches!(launch(&state, "session", "operation", &argv, InputMode::Null), Err(error) if error.code == "session_inactive")
+            matches!(launch(&state, "session", "operation", &Invocation { argv, ..Invocation::default() }), Err(error) if error.code == "session_inactive")
         );
         Ok(())
     }

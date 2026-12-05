@@ -432,6 +432,9 @@ pub enum Request {
         input: InputMode,
         #[serde(default)]
         origin: Origin,
+        /// Discard the command's output inside Latchrun; reply with its status only.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        status_only: bool,
     },
     Shell {
         session: String,
@@ -696,6 +699,26 @@ mod tests {
             Request::Shutdown {}
         ));
         assert!(input.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn status_only_is_optional_and_omitted_by_default() -> Result<(), Failure> {
+        // A service from before this field rejects unknown ones, so a client
+        // must not send it unless it uses it. Older frames must still parse.
+        let older = br#"{"type":"run","session":"work","operation":"op","argv":["/bin/echo"]}"#;
+        let request = read_frame::<_, Request>(&mut [&older[..], b"\n"].concat().as_slice())?;
+        assert!(matches!(
+            &request,
+            Request::Run {
+                status_only: false,
+                ..
+            }
+        ));
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &request)?;
+        let text = String::from_utf8_lossy(&frame);
+        assert!(!text.contains("status_only"));
         Ok(())
     }
 }

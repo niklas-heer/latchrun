@@ -270,6 +270,7 @@ fn invoke(runtime: &Path, params: &Value) -> Result<Value, Failure> {
                     argv,
                     input: InputMode::Null,
                     origin: Origin::Mcp,
+                    status_only: false,
                 },
             );
         }

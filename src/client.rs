@@ -539,6 +539,7 @@ fn run(runtime: &Path, session: &str, arguments: &[&str]) -> Result<i32, Failure
             argv: argv.iter().map(|s| (*s).into()).collect(),
             input,
             origin: Origin::Cli,
+            status_only: false,
         },
         Some(["--shell", script]) => Request::Shell {
             session: session.into(),

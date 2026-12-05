@@ -57,12 +57,20 @@ pub enum WorkerControl {
     Resize { rows: u16, cols: u16 },
 }
 
+/// One admitted command, as the caller asked for it to run.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Invocation {
+    pub argv: Vec<String>,
+    pub input: InputMode,
+    /// Drain and discard the command's output inside the guardian.
+    pub status_only: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 struct WorkerSpec {
     profile: Profile,
-    argv: Vec<String>,
+    invocation: Invocation,
     cached_credentials: Option<Credentials>,
-    input: InputMode,
     resolve_only: bool,
 }
 #[derive(Serialize, Deserialize)]
@@ -73,15 +81,13 @@ struct PtySpec {
 
 pub fn spawn(
     profile: &Profile,
-    argv: &[String],
+    invocation: &Invocation,
     cached_credentials: Option<Credentials>,
-    input: InputMode,
 ) -> Result<Worker, Failure> {
     start_guardian(&WorkerSpec {
         profile: profile.clone(),
-        argv: argv.to_vec(),
+        invocation: invocation.clone(),
         cached_credentials,
-        input,
         resolve_only: false,
     })
 }
@@ -90,9 +96,8 @@ pub fn spawn(
 pub fn spawn_resolver(profile: &Profile) -> Result<Worker, Failure> {
     start_guardian(&WorkerSpec {
         profile: profile.clone(),
-        argv: Vec::new(),
+        invocation: Invocation::default(),
         cached_credentials: None,
-        input: InputMode::Null,
         resolve_only: true,
     })
 }
@@ -289,7 +294,7 @@ impl Supervisor {
         );
         let payload = serde_json::to_string(&PtySpec {
             profile: spec.profile.clone(),
-            argv: spec.argv.clone(),
+            argv: spec.invocation.argv.clone(),
         })
         .map_err(|_| worker_failure())?;
         if payload.len() > 65_536 {
@@ -519,7 +524,7 @@ pub fn worker_main() -> Result<(), Failure> {
     let supervisor = Supervisor::start(
         input,
         Duration::from_secs(spec.profile.timeout_seconds),
-        spec.input,
+        spec.invocation.input,
     )?;
     let result = spec
         .profile
@@ -528,7 +533,7 @@ pub fn worker_main() -> Result<(), Failure> {
             if spec.resolve_only {
                 Ok(())
             } else {
-                spec.profile.authorize(&spec.argv)
+                spec.profile.authorize(&spec.invocation.argv)
             }
         })
         .and_then(|()| execute(&mut spec, &supervisor));
@@ -706,8 +711,9 @@ fn execute(spec: &mut WorkerSpec, supervisor: &Supervisor) -> Result<i32, Failur
     if spec.resolve_only {
         return Ok(0);
     }
+    let invocation = &spec.invocation;
     let mut patterns: Vec<Vec<u8>> = credentials.values().cloned().collect();
-    if matches!(spec.input, InputMode::Tty) {
+    if matches!(invocation.input, InputMode::Tty) {
         for value in credentials.values().filter(|value| value.contains(&b'\n')) {
             let mut terminal_value = Vec::new();
             for byte in value {
@@ -721,12 +727,17 @@ fn execute(spec: &mut WorkerSpec, supervisor: &Supervisor) -> Result<i32, Failur
     }
     let secrets = Arc::new(patterns);
     let (sender, receiver) = mpsc::sync_channel(16);
-    let mut child = if matches!(spec.input, InputMode::Tty) {
+    let sink = if invocation.status_only {
+        Sink::Discard
+    } else {
+        Sink::Forward(secrets)
+    };
+    let mut child = if matches!(invocation.input, InputMode::Tty) {
         let (child, reader) = supervisor.spawn_tty(spec, &credentials)?;
-        pump(reader, "stdout", Arc::clone(&secrets), sender.clone())?;
+        pump(reader, "stdout", sink, sender.clone())?;
         child
     } else {
-        let mut prepared = crate::sandbox::prepare(&spec.profile, &spec.argv)?;
+        let mut prepared = crate::sandbox::prepare(&spec.profile, &invocation.argv)?;
         configure_environment(&mut prepared.command, &spec.profile, &credentials);
         if spec.profile.git_https.is_some() {
             crate::git_credentials::configure(&mut prepared.command, &spec.profile, getpid())?;
@@ -735,25 +746,25 @@ fn execute(spec: &mut WorkerSpec, supervisor: &Supervisor) -> Result<i32, Failur
             .command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .stdin(if matches!(spec.input, InputMode::Pipe) {
+            .stdin(if matches!(invocation.input, InputMode::Pipe) {
                 Stdio::piped()
             } else {
                 Stdio::null()
             });
         let mut child = supervisor.spawn(&mut prepared.command)?;
-        if matches!(spec.input, InputMode::Pipe) {
+        if matches!(invocation.input, InputMode::Pipe) {
             supervisor.start_input(child.stdin.take().ok_or_else(worker_failure)?)?;
         }
         pump(
             child.stdout.take().ok_or_else(worker_failure)?,
             "stdout",
-            Arc::clone(&secrets),
+            sink.clone(),
             sender.clone(),
         )?;
         pump(
             child.stderr.take().ok_or_else(worker_failure)?,
             "stderr",
-            secrets,
+            sink,
             sender.clone(),
         )?;
         child
@@ -804,17 +815,29 @@ fn stream_output(
     }
 }
 
+/// Where a command's output goes.
+#[derive(Clone)]
+enum Sink {
+    /// To the caller, with these secret values redacted.
+    Forward(Arc<Vec<Vec<u8>>>),
+    /// Nowhere: the pipe is drained so the command behaves as in any other run.
+    Discard,
+}
+
 fn pump(
     reader: impl Read + Send + 'static,
     stream: &'static str,
-    secrets: Arc<Vec<Vec<u8>>>,
+    sink: Sink,
     sender: mpsc::SyncSender<Result<Response, Failure>>,
 ) -> Result<(), Failure> {
     thread::Builder::new()
         .name("output".into())
         .spawn(move || {
             let mut reader = reader;
-            let mut redactor = Redactor::new(secrets);
+            let mut redactor = match sink {
+                Sink::Forward(secrets) => Some(Redactor::new(secrets)),
+                Sink::Discard => None,
+            };
             let mut chunk = [0_u8; 8192];
             loop {
                 let size = match reader.read(&mut chunk) {
@@ -825,7 +848,9 @@ fn pump(
                         return;
                     }
                 };
-                let data = redactor.push(&chunk[..size], size == 0);
+                let data = redactor.as_mut().map_or_else(Vec::new, |redactor| {
+                    redactor.push(&chunk[..size], size == 0)
+                });
                 for chunk in data.chunks(8192) {
                     if sender
                         .send(Ok(Response::Output {

@@ -187,6 +187,20 @@ Bash, Zsh and Fish are covered as caller shells and configured child shells, inc
 
 Exact known secret values are redacted across read boundaries, including terminal newline conversion. Encoded or partial secrets, values split between stdout and stderr, and other credentials discovered by a child are outside that safeguard. No command output is retained in history.
 
+## Status-only runs
+
+Tools that coordinate agents can talk to the service socket directly. A `run` request accepts an optional field that the CLI and the MCP adapter do not set.
+
+```json
+{"type": "run", "session": "work", "operation": "op-1",
+ "argv": ["/usr/bin/make", "test"], "input": "null", "origin": "mcp",
+ "status_only": true}
+```
+
+**`status_only`** discards the command's output inside Latchrun. The service replies with `accepted` and then `finished` with the exit code, or with `error`. It never sends an `output` frame, so the caller never receives anything the command printed, including a secret in a transformed form that redaction would miss. Latchrun still reads the pipes to the end, so the command behaves as in any other run.
+
+A service older than this field rejects a request that uses it with `invalid_request` and runs nothing.
+
 ## Sandbox and workflow recipes
 
 Set `sandbox.enabled` to opt into OS enforcement. The project is readable by default; declare writable directories, additional readable installations and protected paths. Network defaults to deny, including host loopback and filesystem Unix sockets. `network: "allow"` grants general network access, not a host allowlist. A missing or incompatible backend fails closed.
