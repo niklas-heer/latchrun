@@ -25,6 +25,7 @@ use crate::{
     analytics::{ActivityRecord, Analytics, OperationRecord},
     clock::Moment,
     execution,
+    image::Installed,
     protocol::{
         Failure, InputMode, Origin, Profile, Request, Response, SessionGrant, random_id,
         read_frame, validate_id, write_frame,
@@ -104,6 +105,7 @@ struct State {
     journal_failed: bool,
     analytics: Option<Analytics>,
     analytics_path: Option<PathBuf>,
+    installed: Option<Installed>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -410,7 +412,8 @@ impl State {
                     }
                 }
             }
-            if profile.git_https.is_some() {
+            // The Linux backend supplies the credential helper itself.
+            if profile.git_https.is_some() && !cfg!(target_os = "linux") {
                 profile.sandbox.read_paths.push(std::env::current_exe()?);
             }
         }
@@ -720,6 +723,7 @@ fn dispatch(state: &mut State, request: Request) -> Result<Value, Failure> {
             Ok(json!({"status":"recorded"}))
         }
         Request::Ping {} => Ok(json!({"status":"running","version":env!("CARGO_PKG_VERSION"),
+            "binary_replaced":state.installed.as_ref().is_some_and(Installed::replaced),
             "statistics":{"accepted":state.used_operations.len(),"denied":state.denied,
                 "running":state.operations.values().filter(|op|op.active()).count(),
                 "succeeded":state.operations.values().filter(|op|op.status == "succeeded").count(),
@@ -1177,8 +1181,12 @@ impl Drop for ClientGuard {
 pub fn serve(runtime: &Path, data: &Path) -> Result<(), Failure> {
     nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_CORE, 0, 0)
         .map_err(|_| Failure::new("service_error", "Cannot disable core dumps."))?;
+    let installed = Installed::capture()?;
     let (listener, _lock, _socket) = listener(runtime)?;
-    let state = Arc::new(Mutex::new(State::recover(runtime, data)?));
+    let state = Arc::new(Mutex::new(State {
+        installed: Some(installed),
+        ..State::recover(runtime, data)?
+    }));
     let stopping = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&stopping))

@@ -46,7 +46,9 @@ A command-admission persistence failure denies execution. A failure to persist a
 
 ## Upgrading a running service
 
-Stop the old service before replacing/restarting it with the new binary, preserving the runtime journal and selected data directory. `service start` is idempotent and will keep an already running older daemon; it does not upgrade its protocol or enable analytics in place. Restart the dashboard and MCP adapter too. The package version may remain unchanged between repository builds, so a matching `--version` alone does not prove the daemon implements the new analytics requests. Resume interrupted/stopped sessions explicitly with their profiles; no work is replayed.
+`service start` leaves a running service alone when it has the same version and its executable is unchanged on disk. Otherwise it stops that service and starts the new binary, preserving the runtime journal and selected data directory. `service status` shows `binary_replaced: true` after a package upgrade or rebuild replaced the file; until the restart, the old service keeps running commands on Linux. Restart the dashboard and MCP adapter too. Resume interrupted/stopped sessions explicitly with their profiles; no work is replayed.
+
+A build installed at a different path with an unchanged package version is not detected, so stop that service before starting the new one.
 
 ## Agent activity
 

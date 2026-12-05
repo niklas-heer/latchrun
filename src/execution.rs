@@ -1,5 +1,6 @@
 //! Credential resolution and process supervision in a short-lived guardian.
 use crate::{
+    image,
     protocol::{Failure, InputMode, Profile, Response, read_frame, write_frame},
     providers::{self, Credentials, SECRET_LIMIT},
 };
@@ -8,7 +9,7 @@ use nix::{
         resource::{Resource, setrlimit},
         signal::{Signal, killpg},
     },
-    unistd::{Pid, User, getpgid, getsid, getuid},
+    unistd::{Pid, User, getpgid, getpid, getppid, getsid, getuid},
 };
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
@@ -97,7 +98,8 @@ pub fn spawn_resolver(profile: &Profile) -> Result<Worker, Failure> {
 }
 
 fn start_guardian(spec: &WorkerSpec) -> Result<Worker, Failure> {
-    let mut child = Command::new(std::env::current_exe().map_err(|_| worker_failure())?)
+    let mut child = Command::new(image::helper_executable().map_err(|_| worker_failure())?)
+        .arg0("latchrun")
         .arg("__worker")
         .process_group(0)
         .env_clear()
@@ -264,8 +266,10 @@ impl Supervisor {
         let pair = native_pty_system()
             .openpty(state.size)
             .map_err(|_| worker_failure())?;
+        // The PTY library always passes this path as the short-lived helper's
+        // argv[0]; the helper replaces itself with the approved command.
         let mut builder =
-            CommandBuilder::new(std::env::current_exe().map_err(|_| worker_failure())?);
+            CommandBuilder::new(image::helper_executable().map_err(|_| worker_failure())?);
         builder.arg("__ptyexec");
         builder.env_clear();
         builder.cwd(&spec.profile.project);
@@ -679,8 +683,9 @@ pub fn pty_exec_main() -> Result<(), Failure> {
             .get("TERM")
             .map_or("xterm-256color", String::as_str),
     );
-    if let Some(git) = &spec.profile.git_https {
-        crate::git_credentials::configure(&mut prepared.command, git)?;
+    if spec.profile.git_https.is_some() {
+        // The guardian, this process's parent, lives as long as the command.
+        crate::git_credentials::configure(&mut prepared.command, &spec.profile, getppid())?;
     }
     let _ = prepared.command.exec();
     Err(worker_failure())
@@ -723,8 +728,8 @@ fn execute(spec: &mut WorkerSpec, supervisor: &Supervisor) -> Result<i32, Failur
     } else {
         let mut prepared = crate::sandbox::prepare(&spec.profile, &spec.argv)?;
         configure_environment(&mut prepared.command, &spec.profile, &credentials);
-        if let Some(git) = &spec.profile.git_https {
-            crate::git_credentials::configure(&mut prepared.command, git)?;
+        if spec.profile.git_https.is_some() {
+            crate::git_credentials::configure(&mut prepared.command, &spec.profile, getpid())?;
         }
         prepared
             .command

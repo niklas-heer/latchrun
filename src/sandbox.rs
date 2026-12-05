@@ -38,6 +38,10 @@ pub struct SandboxPolicy {
     pub keychain: bool,
 }
 
+/// Where the Linux sandbox places this executable for Git's credential helper.
+#[cfg(target_os = "linux")]
+pub const GIT_HELPER: &str = "/.latchrun/git-helper";
+
 /// Keep this object alive until spawning: the Linux sandbox descriptors are owned here.
 pub struct PreparedCommand {
     pub command: Command,
@@ -347,7 +351,7 @@ fn platform_prepare(
 }
 
 /// What every sandbox contains before the profile's own grants, which therefore
-/// take precedence: OS runtime roots, the account and certificates.
+/// take precedence: OS runtime roots, the account, certificates and helpers.
 #[cfg(target_os = "linux")]
 fn runtime_mounts(
     command: &mut Command,
@@ -376,6 +380,16 @@ fn runtime_mounts(
     }
     if profile.sandbox.network == NetworkPolicy::Allow {
         trust_stores(command);
+    }
+    if profile.git_https.is_some() {
+        // A copy of the running file works even after it was replaced on disk,
+        // which a bind mount of a removed file cannot.
+        let image: std::os::fd::OwnedFd = fs::File::open("/proc/self/exe")
+            .map_err(|_| unavailable())?
+            .into();
+        inherit(&image)?;
+        bind_data(command, &image, "0500", GIT_HELPER);
+        files.push(image);
     }
     Ok(files)
 }

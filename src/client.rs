@@ -450,8 +450,11 @@ fn show(runtime: &Path, query: &Request) -> Result<i32, Failure> {
 fn start_service(runtime: &Path, data: &Path) -> Result<(), Failure> {
     prepare_runtime(runtime)?;
     if let Ok(Response::Ok { data: status }) = request(runtime, &Request::Ping {}) {
+        // A service whose executable was upgraded in place keeps running the
+        // old code, even when the version string did not change.
         if status.get("version").and_then(serde_json::Value::as_str)
             == Some(env!("CARGO_PKG_VERSION"))
+            && status.get("binary_replaced") != Some(&serde_json::Value::Bool(true))
         {
             show(runtime, &Request::Ping {})?;
             return Ok(());
