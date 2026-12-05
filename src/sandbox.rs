@@ -300,6 +300,10 @@ fn platform_prepare(
             command.args(["--ro-bind", path, path]);
         }
     }
+    // These precede explicit grants, so a profile that grants them wins.
+    if profile.sandbox.network == NetworkPolicy::Allow {
+        trust_stores(&mut command);
+    }
     command
         .arg("--ro-bind")
         .arg(&profile.project)
@@ -313,14 +317,11 @@ fn platform_prepare(
     let mut files = Vec::new();
     if profile.sandbox.network == NetworkPolicy::Allow {
         command.arg("--share-net");
-        for path in [
-            "/etc/resolv.conf",
-            "/etc/hosts",
-            "/etc/nsswitch.conf",
-            "/etc/ssl/certs",
-        ] {
-            if Path::new(path).exists() {
-                command.args(["--ro-bind", path, path]);
+        for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"] {
+            // systemd-resolved and others link resolv.conf into /run, which the
+            // sandbox does not have: mount the file the link points at.
+            if let Ok(source) = fs::canonicalize(path) {
+                command.arg("--ro-bind").arg(source).arg(path);
             }
         }
         if let Some(socket) = &profile.ssh_auth_sock {
@@ -362,6 +363,26 @@ fn platform_prepare(
         command,
         _files: files,
     })
+}
+
+/// Public certificate authorities and TLS policy, wherever the distribution
+/// keeps them. `/etc/ssl/certs` often only links into the other directories.
+#[cfg(target_os = "linux")]
+fn trust_stores(command: &mut Command) {
+    for path in [
+        "/etc/ssl",
+        "/etc/ca-certificates",
+        "/etc/pki",
+        "/etc/crypto-policies",
+    ] {
+        command.args(["--ro-bind-try", path, path]);
+    }
+    // Private keys live beside the public stores and stay hidden.
+    for path in ["/etc/ssl/private", "/etc/pki/tls/private"] {
+        if Path::new(path).is_dir() {
+            command.args(["--tmpfs", path, "--remount-ro", path]);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

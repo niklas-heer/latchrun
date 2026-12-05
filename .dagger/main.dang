@@ -29,7 +29,7 @@ type LatchrunCi {
     container
       .from("ghcr.io/jdx/mise:2026.9.5")
       .withExec(["apt-get", "update"])
-      .withExec(["apt-get", "install", "--yes", "--no-install-recommends", "bubblewrap", "bash", "zsh", "fish"])
+      .withExec(["apt-get", "install", "--yes", "--no-install-recommends", "bubblewrap", "bash", "zsh", "fish", "openssl"])
       .withExec(["/bin/bash", "--version"])
       .withExec(["/bin/zsh", "--version"])
       .withExec(["/usr/bin/fish", "--version"])
@@ -57,7 +57,7 @@ type LatchrunCi {
     container
       .from("ghcr.io/jdx/mise:2026.9.5")
       .withExec(["apt-get", "update"])
-      .withExec(["apt-get", "install", "--yes", "--no-install-recommends", "bubblewrap", "bash", "zsh", "fish"])
+      .withExec(["apt-get", "install", "--yes", "--no-install-recommends", "bubblewrap", "bash", "zsh", "fish", "openssl"])
       .withoutFile("/mise/config.toml")
       .withWorkdir("/src")
       .withEnvVariable("MISE_TRUSTED_CONFIG_PATHS", "/src")

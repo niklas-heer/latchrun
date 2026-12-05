@@ -306,6 +306,61 @@ fn sandbox_allowed_network_can_verify_system_certificates() {
     }
 }
 
+// Certificate stores and the resolver configuration are often links into
+// directories that differ between distributions.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_allowed_network_reads_host_certificates_and_resolver() {
+    use std::fmt::Write as _;
+
+    let fixture = Fixture::new();
+    let readable: Vec<&str> = [
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/resolv.conf",
+    ]
+    .into_iter()
+    .filter(|path| fs::read(path).is_ok_and(|bytes| !bytes.is_empty()))
+    .collect();
+    assert!(!readable.is_empty(), "host has no certificate bundle");
+    let mut script = String::from("set -eu; ");
+    for path in &readable {
+        write!(
+            script,
+            "test -s {path} || {{ echo {path} >&2; exit 41; }}; "
+        )
+        .unwrap();
+    }
+    if let Some(bundle) = readable
+        .iter()
+        .find(|path| path.contains("/certs/") || path.ends_with("cert.pem"))
+        && Path::new("/usr/bin/openssl").exists()
+    {
+        // Offline: the bundle's first root must be trusted by the default store.
+        write!(script, "/usr/bin/openssl verify {bundle} >/dev/null; ").unwrap();
+    }
+    for private in ["/etc/ssl/private", "/etc/pki/tls/private"] {
+        if Path::new(private).is_dir() {
+            write!(script, "test -z \"$(ls -A {private})\"; ").unwrap();
+        }
+    }
+    script.push_str("echo trust-ok");
+    let shell = Path::new("/bin/sh");
+    success(&fixture.start(
+        "trust",
+        shell,
+        &["-c", &script],
+        &json!({"enabled":true,"network":"allow"}),
+    ));
+    let output = fixture.execute("trust", shell, &["-c", &script]);
+    if unavailable_is_expected(&output) {
+        return;
+    }
+    success(&output);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("trust-ok"));
+}
+
 #[test]
 fn sandbox_probe_child() {
     if std::env::var("TEST_SECRET").as_deref() != Ok("latchrun-fake-network-probe") {
