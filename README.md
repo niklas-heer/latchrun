@@ -29,6 +29,21 @@ latchrun --version
 
 Homebrew installs a prebuilt binary for macOS 15+ (Apple Silicon or Intel) and Linux with glibc 2.39+ (ARM64 or x86_64); no Rust toolchain is needed. You can also download archives and checksums from [GitHub Releases](https://github.com/niklas-heer/latchrun/releases). See [release platform requirements](docs/releasing.md#build-and-publish) for details.
 
+On Arch Linux or [Omarchy](https://omarchy.org), set up the signed `[nheer]` pacman repository once. The script asks for `sudo`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/niklas-heer/arch-repo/main/scripts/install-repo.sh | bash
+```
+
+Then install the package:
+
+```sh
+omarchy pkg add latchrun    # Omarchy
+sudo pacman -S latchrun     # Arch Linux
+```
+
+The packages and the repository database are GPG-signed (`x86_64`). See [niklas-heer/arch-repo](https://github.com/niklas-heer/arch-repo) for manual setup and key fingerprint verification.
+
 With [Nix](https://nixos.org) flakes on Linux or Apple Silicon macOS, build and install the latest `main` from source:
 
 ```sh
