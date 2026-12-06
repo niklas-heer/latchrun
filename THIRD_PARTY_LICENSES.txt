@@ -196,10 +196,10 @@ DEALINGS IN THE SOFTWARE.
 -------------------------------------------------------------------------------
 MIT License (MIT)
 -------------------------------------------------------------------------------
-Crate: libsqlite3-sys 0.38.2
+Crate: libsqlite3-sys 0.39.1
 Source: https://github.com/rusqlite/rusqlite
 Author: The rusqlite developers
-Crate: rusqlite 0.40.2
+Crate: rusqlite 0.41.1
 Source: https://github.com/rusqlite/rusqlite
 Author: The rusqlite developers
 
@@ -620,7 +620,7 @@ Author: Alex Crichton <alex@alexcrichton.com>
 Crate: quote 1.0.47
 Source: https://github.com/dtolnay/quote
 Author: David Tolnay <dtolnay@gmail.com>
-Crate: rustix 1.1.5
+Crate: rustix 1.1.6
 Source: https://github.com/bytecodealliance/rustix
 Author: Dan Gohman <dev@sunfishcode.online>
 Author: Jakub Konka <kubkon@jakubkonka.com>
@@ -831,9 +831,9 @@ authorization of the copyright holder.
 
 
 -------------------------------------------------------------------------------
-Bundled SQLite 3.53.2 — public-domain source disclaimer
+Bundled SQLite 3.54.1 — public-domain source disclaimer
 -------------------------------------------------------------------------------
-Included by libsqlite3-sys 0.38.2 through rusqlite's bundled feature.
+Included by libsqlite3-sys 0.39.1 through rusqlite's bundled feature.
 Source: https://sqlite.org/
 Source file: libsqlite3-sys/sqlite3/sqlite3.c
 
@@ -844,4 +844,4 @@ a legal notice, here is a blessing:
    May you find forgiveness for yourself and forgive others.
    May you share freely, never taking more than you give.
 
-Cargo.lock SHA-256: 0627cde4204bc656e79474a3af92ba9fc8a8c78b321e65b7868b590bff14888f
+Cargo.lock SHA-256: 8159f4133d62953dc0a6b65c3fbb04aec1d9cb4c24799c7e6bc7f74dba557f37
