@@ -3,6 +3,14 @@
 Generated from [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 See [the release policy](docs/releasing.md) for versioning and compatibility.
 
+## [0.4.1](https://github.com/niklas-heer/latchrun/releases/tag/v0.4.1) - 2026-12-06
+
+This release updates two dependencies to fix security advisories. Existing CLI commands, MCP tools, and profile files remain compatible. After upgrading, run `latchrun service start` to replace the old service. Restarting it ends its active sessions.
+
+### Fixes
+
+- **deps:** Update rusqlite to 0.41.1, which bundles SQLite 3.54.1. Older bundled SQLite could disclose uninitialized page-cache memory through a crafted WAL file (GHSA-72w2-rjgg-q729). Update rustix to 1.1.6, which no longer marks unwritten bytes as initialized when its xattr functions get a zero-length buffer (GHSA-jh2m-fhpj-3vr7, RUSTSEC-2026-0486). ([acbe72c](https://github.com/niklas-heer/latchrun/commit/acbe72c))
+
 ## [0.4.0](https://github.com/niklas-heer/latchrun/releases/tag/v0.4.0) - 2026-12-06
 
 This release adds two socket-level execution options for orchestrators and multi-worktree runners. Existing CLI commands, MCP tools, and profile files remain compatible. After upgrading, run `latchrun service start` to replace the old service. Restarting it ends its active sessions.
