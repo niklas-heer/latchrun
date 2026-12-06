@@ -3,6 +3,15 @@
 Generated from [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 See [the release policy](docs/releasing.md) for versioning and compatibility.
 
+## [0.4.0](https://github.com/niklas-heer/latchrun/releases/tag/v0.4.0) - 2026-12-06
+
+This release adds two socket-level execution options for orchestrators and multi-worktree runners. Existing CLI commands, MCP tools, and profile files remain compatible. After upgrading, run `latchrun service start` to replace the old service. Restarting it ends its active sessions.
+
+### Features
+
+- **run:** Add an optional `status_only` flag on `Request::Run`. When set to `true`, Latchrun drains and discards child stdout and stderr inside its own worker and sends only `accepted` and `finished` (or `error`) frames over the Unix socket so secret values never enter the caller's process memory. ([6db9528](https://github.com/niklas-heer/latchrun/commit/6db9528))
+- **run:** Add an optional `working_dir` field on `Request::Run` and `allowed_worktree_roots` on session profiles. Latchrun verifies that `working_dir` and its Git worktree top level stay strictly inside an allowed root, share the project's Git common directory, and are registered by that repository before executing the command there (and masks protected paths inside the worktree under Linux sandboxing). ([9dd12d0](https://github.com/niklas-heer/latchrun/commit/9dd12d0))
+
 ## [0.3.2](https://github.com/niklas-heer/latchrun/releases/tag/v0.3.2) - 2026-12-05
 
 This release fixes session lifetimes on machines that sleep, two problems in the Linux sandbox, and two smaller issues with upgrades and configuration. After upgrading, run `latchrun service start` to replace the old service. Restarting it ends its sessions.

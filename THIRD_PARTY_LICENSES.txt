@@ -575,7 +575,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 -------------------------------------------------------------------------------
 MIT License (MIT)
 -------------------------------------------------------------------------------
-Crate: latchrun 0.3.2
+Crate: latchrun 0.4.0
 Source: https://github.com/niklas-heer/latchrun
 
 MIT License
@@ -844,4 +844,4 @@ a legal notice, here is a blessing:
    May you find forgiveness for yourself and forgive others.
    May you share freely, never taking more than you give.
 
-Cargo.lock SHA-256: 5472ff1e3f593923a939de6d32ee281d3703385a2ba36414c3ae86318f401391
+Cargo.lock SHA-256: 0627cde4204bc656e79474a3af92ba9fc8a8c78b321e65b7868b590bff14888f
