@@ -3,6 +3,14 @@
 Generated from [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 See [the release policy](docs/releasing.md) for versioning and compatibility.
 
+## [0.4.2](https://github.com/niklas-heer/latchrun/releases/tag/v0.4.2) - 2026-12-16
+
+This release updates one dependency to fix security advisories. Existing CLI commands, MCP tools, and profile files remain compatible. After upgrading, run `latchrun service start` to replace the old service. Restarting it ends its active sessions.
+
+### Fixes
+
+- **deps:** Update serde_json to 1.0.157. Older versions could skip JSON validation when deserializing a `RawValue` from a `Map` (RUSTSEC-2026-0649), overflow the stack while parsing crafted input into a `Value` (RUSTSEC-2026-0650), and produce an error message that is not valid UTF-8 for a boolean map key (RUSTSEC-2026-0659). ([afd4ec6](https://github.com/niklas-heer/latchrun/commit/afd4ec6))
+
 ## [0.4.1](https://github.com/niklas-heer/latchrun/releases/tag/v0.4.1) - 2026-12-06
 
 This release updates two dependencies to fix security advisories. Existing CLI commands, MCP tools, and profile files remain compatible. After upgrading, run `latchrun service start` to replace the old service. Restarting it ends its active sessions.
