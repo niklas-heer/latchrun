@@ -15,6 +15,10 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ../Cargo.lock;
 
+  # Keep rusqlite's bundled SQLite, as in every other build of latchrun. Since
+  # 26.11, nixpkgs otherwise makes Rust crates link system libraries.
+  dontCargoUseSystemLibs = true;
+
   # CI runs the full suite; the package build only proves the binary starts.
   doCheck = false;
   doInstallCheck = true;
