@@ -39,7 +39,24 @@ jobs:
         with:
           version: 2026.9.5
       - name: Install Fish for the required shell matrix
+        if: runner.arch == 'ARM64'
         run: brew install fish
+      # Homebrew has no Intel macOS bottles, so it would build Fish, LLVM and Rust
+      # from source and exceed the job timeout. The official app is universal.
+      - name: Install the official Fish release on Intel
+        if: runner.arch == 'X64'
+        env:
+          FISH_VERSION: "4.9.3"
+          FISH_SHA256: 3619fa92d540ed0dff4816594429290550d21b92226e0523457e5f0242c5e9a8
+        run: |
+          archive="$RUNNER_TEMP/fish.app.zip"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            "https://github.com/fish-shell/fish-shell/releases/download/$FISH_VERSION/fish-$FISH_VERSION.app.zip"
+          echo "$FISH_SHA256  $archive" | shasum -a 256 --check
+          unzip -q "$archive" -d "$RUNNER_TEMP/fish"
+          bin="$RUNNER_TEMP/fish/fish-$FISH_VERSION.app/Contents/Resources/base/usr/local/bin"
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "LATCHRUN_TEST_FISH=$bin/fish" >> "$GITHUB_ENV"
       - name: Record shell versions
         run: |
           /bin/bash --version

@@ -636,10 +636,8 @@ Crate: serde_derive 1.0.229
 Source: https://github.com/serde-rs/serde
 Author: Erick Tryzelaar <erick.tryzelaar@gmail.com>
 Author: David Tolnay <dtolnay@gmail.com>
-Crate: serde_json 1.0.151
+Crate: serde_json 1.0.157
 Source: https://github.com/serde-rs/json
-Author: Erick Tryzelaar <erick.tryzelaar@gmail.com>
-Author: David Tolnay <dtolnay@gmail.com>
 Crate: syn 2.0.119
 Source: https://github.com/dtolnay/syn
 Author: David Tolnay <dtolnay@gmail.com>
@@ -844,4 +842,4 @@ a legal notice, here is a blessing:
    May you find forgiveness for yourself and forgive others.
    May you share freely, never taking more than you give.
 
-Cargo.lock SHA-256: 95fce459081d4d7b4a43a2666c0c6678a6f1ef10f01cbc781876bed5e9ac025e
+Cargo.lock SHA-256: 1a0d28245759252502fa360afff6adfeeb044f6c4604c78825e08d83f1977c46
