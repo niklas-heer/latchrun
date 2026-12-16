@@ -3,6 +3,14 @@
 Generated from [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 See [the release policy](docs/releasing.md) for versioning and compatibility.
 
+## [0.4.4](https://github.com/niklas-heer/latchrun/releases/tag/v0.4.4) - 2026-12-16
+
+This release adds an interactive demo to the project website. The `latchrun` program works the same as in 0.4.3, so you can skip this upgrade. If you do upgrade, run `latchrun service start` to replace the old service. Restarting it ends its active sessions.
+
+### Features
+
+- **website:** Add a [demo session](https://latchrun.nheer.io/#demo) that runs entirely in the browser with a made-up credential. It shows which commands a profile approves or rejects, and the README now links to it. ([bde947d](https://github.com/niklas-heer/latchrun/commit/bde947d))
+
 ## [0.4.3](https://github.com/niklas-heer/latchrun/releases/tag/v0.4.3) - 2026-12-16
 
 This release updates one dependency to fix security advisories. Existing CLI commands, MCP tools, and profile files remain compatible. After upgrading, run `latchrun service start` to replace the old service. Restarting it ends its active sessions.
