@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="510" height="336" viewBox="0 0 510 336" fill="none">
+  <title>Latchrun key</title>
+  <defs>
+    <linearGradient id="top" x1="0" x2=".8" y1=".1" y2="1">
+      <stop stop-color="#529f7d"/><stop offset=".35" stop-color="#23664e"/><stop offset="1" stop-color="#12382c"/>
+    </linearGradient>
+    <linearGradient id="gold" x1=".7" x2=".3" y1="0" y2="1">
+      <stop stop-color="#ffd88b"/><stop offset=".32" stop-color="#fff5c6"/><stop offset=".36" stop-color="#ffc858"/><stop offset="1" stop-color="#eda03e"/>
+    </linearGradient>
+    <linearGradient id="rim"><stop stop-color="#ad6619"/><stop offset=".48" stop-color="#f0aa3e"/><stop offset=".84" stop-color="#8f4e0a"/><stop offset="1" stop-color="#c78723"/></linearGradient>
+    <pattern id="dots" width="17" height="17" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#287152" opacity=".26"/></pattern>
+    <filter id="shade" x="-35%" y="-50%" width="180%" height="220%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+    <path id="shaft" d="M142 19H360l28 26-21 21h-16l-12-13-15 13h-14l-11-18h-14l-12 18h-17l-15-12-15 12h-84Z"/>
+    <path id="case" d="M38-22h95q13 0 19 9l21 32v46l-21 33q-7 10-19 10H38Q2 108 2 72V14Q2-22 38-22Z"/>
+    <pattern id="grip" width="5" height="5" patternUnits="userSpaceOnUse"><path d="M1 0v5" stroke="#041c14"/><path d="M2 0v5" stroke="#8abfa8"/></pattern>
+    <g id="mark"><path d="M-6 0H6M0-6V6" stroke="#448268" stroke-width="1.5"/></g>
+  </defs>
+  <rect x="11" y="12" width="489" height="307" fill="url(#dots)"/>
+  <use href="#mark" x="18" y="18"/><use href="#mark" x="494" y="18"/><use href="#mark" x="18" y="307"/><use href="#mark" x="494" y="307"/>
+  <g stroke="#47745d" stroke-dasharray="4 5"><path d="M23 281 475 57M23 38 223 38V162M318 123V279H480"/></g>
+  <g transform="translate(63 202) rotate(-25)">
+    <g fill="#10422b" opacity=".24" filter="url(#shade)" transform="translate(-9 26)"><use href="#shaft"/><use href="#case"/></g>
+    <g stroke="#523e23" stroke-width="1.7" stroke-linejoin="round">
+      <use href="#shaft" fill="url(#rim)" y="8"/>
+      <path d="M388 45v8l-21 21v-8Zm-37 21v8l-12-13v-8Zm-41 0v8l-11-18v-8Zm-54 0v8l-15-12v-8Z" fill="#ad6619"/>
+      <use href="#shaft" fill="url(#gold)"/>
+      <path d="M173 29h187l11 9H173Z" fill="#c28229" stroke="#a86422"/>
+      <path d="M174 38h197M173 21h185" stroke="#fff9cd" stroke-width="2"/>
+      <path d="M174 46h98" stroke="#df9430"/>
+      <rect x="169" y="12" width="17" height="68" rx="3" fill="url(#rim)"/>
+      <rect x="169" y="6" width="17" height="68" rx="3" fill="url(#gold)"/>
+    </g>
+    <g stroke="#0c3025" stroke-width="2">
+      <use href="#case" fill="#09261d" y="13"/>
+      <path d="m151 99 22-34v13l-21 33Z" fill="#0b291f"/>
+      <path d="M36 108h98v12H36Z" fill="url(#grip)" stroke="none" opacity=".55"/>
+      <use href="#case" fill="url(#top)"/>
+      <use href="#case" transform="translate(6 3) scale(.93)" stroke="#7ab69b" stroke-width="1.3"/>
+      <rect x="17" y="17" width="17" height="51" rx="8.5" fill="#112d25" stroke="#6b9b84"/>
+      <rect x="20" y="24" width="11" height="40" rx="6" fill="#eaf3e6"/>
+      <circle cx="95" cy="43" r="47" fill="#143d30" stroke="#427d66"/>
+      <circle cx="95" cy="43" r="42" stroke="#061e16" stroke-width="4" fill="url(#top)"/>
+      <circle cx="95" cy="41" r="41" stroke="#519278" stroke-width="1.4"/>
+    </g>
+    <path d="M95 21H77a3 3 0 0 0-3 3v36q0 3 3 3h18" stroke="#95efc7" stroke-width="7" stroke-linecap="round"/>
+    <path d="m95 30 21 12-21 12Z" stroke="#edfff2" fill="#edfff2" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M149 24v36m5-36v36m5-36v36" stroke="#77a692" stroke-width="2"/>
+  </g>
+  <g fill="#325f4a" font-family="ui-monospace,Menlo,monospace" font-size="12" letter-spacing="1.5">
+    <text x="34" y="32">01 / PROFILE</text>
+    <text x="338" y="299">02 / EXACT MATCH</text>
+    <circle cx="223" cy="38" r="3"/><circle cx="318" cy="279" r="3"/>
+  </g>
+</svg>

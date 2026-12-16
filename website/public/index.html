@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Latchrun · Scoped credentials for commands</title>
+  <meta name="description" content="Give a command the credential it needs on macOS and Linux. Try a sample session, change one argument and see what Latchrun allows.">
+  <link rel="canonical" href="https://latchrun.nheer.io/">
+  <meta property="og:url" content="https://latchrun.nheer.io/">
+  <meta property="og:title" content="Latchrun · Scoped credentials for commands">
+  <meta property="og:description" content="Run a sample command with a fake credential, change one argument and inspect the result.">
+  <meta property="og:type" content="website">
+  <link rel="icon" href="/latchrun-icon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="wrap">
+    <a class="brand" href="/"><img src="/latchrun-icon.svg" width="38" height="38" alt="">Latchrun</a>
+    <nav aria-label="Main">
+      <a href="https://github.com/niklas-heer/latchrun#try-it-without-a-vault" data-event="docs">Docs</a>
+      <a href="https://github.com/niklas-heer/latchrun" data-event="github">GitHub <span aria-hidden="true">↗</span></a>
+      <a href="#install" class="button small">Install</a>
+    </nav>
+  </header>
+  <main>
+    <section class="wrap hero" aria-labelledby="headline">
+      <div>
+        <p class="label">macOS + Linux <span>/</span> v{{version}}</p>
+        <h1 id="headline">One command<br>gets <em>the key.</em></h1>
+        <p class="lead">Let a coding agent run an approved command. Latchrun checks the arguments and supplies credentials to the process on your machine.</p>
+        <div class="actions">
+          <a class="button" href="#demo">Try a session <span aria-hidden="true">↓</span></a>
+          <a class="text-link" href="#scope">How it works</a>
+        </div>
+      </div>
+      <img class="key" src="/key.svg" width="510" height="336" alt="">
+    </section>
+    <section id="demo" class="wrap" aria-labelledby="demo-heading">
+      <div class="bar">
+        <h2 id="demo-heading">Try a session</h2>
+        <button id="restart" class="reset" hidden><span aria-hidden="true">↺</span> Start over</button>
+      </div>
+      <p class="intro">This browser simulation uses a fake credential. It runs no commands and never connects to your machine.</p>
+      <noscript><p>Enable JavaScript to try the simulation or <a href="https://github.com/niklas-heer/latchrun#try-it-without-a-vault">follow the terminal example</a>.</p></noscript>
+      <div class="console" id="console" hidden>
+        <div class="workspace">
+          <div class="request">
+            <div class="bar">
+              <p class="label">Allowed command</p>
+              <a class="file" href="https://github.com/niklas-heer/latchrun/blob/main/examples/fake.json" data-event="docs">fake.json ↗</a>
+            </div>
+            <code class="rule">/usr/bin/printenv TEST_SECRET</code>
+            <fieldset>
+              <legend>Choose a request</legend>
+              <div class="choices">
+                <label><input type="radio" name="mode" value="match" checked><span>Match rule</span></label>
+                <label><input type="radio" name="mode" value="change"><span>Change argument</span></label>
+                <label><input type="radio" name="mode" value="repeat" disabled><span>Reuse ID</span></label>
+              </div>
+            </fieldset>
+            <code class="command">latchrun run demo <span>--operation</span> <strong id="operation"></strong> <span class="args">-- /usr/bin/printenv</span> <strong id="argument"></strong></code>
+            <button type="button" class="button" id="run"><span aria-hidden="true">▶</span><span id="run-label">Run example</span></button>
+          </div>
+          <div class="terminal" role="status" aria-atomic="true">
+            <div class="bar"><span class="label">Session / demo</span><span class="light">Simulation</span></div>
+            <div class="flow" aria-hidden="true"><span>ID</span><i></i><span>Rule</span><i></i><span>Process</span></div>
+            <h3 id="outcome"></h3>
+            <code id="output"></code>
+            <p id="reason"></p>
+          </div>
+        </div>
+        <details id="activity">
+          <summary><span>Inspect activity</span><span class="total" id="total"></span></summary>
+          <div class="activity-body">
+            <h3>Sample dashboard</h3>
+            <dl class="stats">
+              <div><dt>Executed</dt><dd id="executed"></dd></div>
+              <div><dt>Denied by rule</dt><dd id="denied"></dd></div>
+              <div><dt>Duplicate IDs</dt><dd id="duplicates"></dd></div>
+            </dl>
+            <p id="history-caption"></p>
+            <table aria-labelledby="history-caption">
+              <thead><tr><th>Operation ID</th><th>Decision</th><th>Exit</th></tr></thead>
+              <tbody id="history"></tbody>
+            </table>
+            <p>These are attempts in this tab. Latchrun’s <a data-event="docs" href="https://github.com/niklas-heer/latchrun/blob/main/docs/dashboard.md">local dashboard</a> shows sessions, operations and access decisions. Only an accepted request reserves its ID.</p>
+          </div>
+        </details>
+      </div>
+    </section>
+    <div class="wrap notes">
+      <section id="scope" aria-labelledby="scope-heading">
+        <p class="label">Under the hood</p>
+        <h2 id="scope-heading">What gets through?</h2>
+        <p>In the default mode, the executable and every argument must match an entry in your profile. The approved process receives the declared credentials from 1Password, <code>pass</code> or a local file.</p>
+        <p>Only approve programs you trust. A command can disclose a credential even when Latchrun masks the exact value in its output. The optional sandbox limits file and network access.</p>
+        <a data-event="docs" class="text-link" href="https://github.com/niklas-heer/latchrun/blob/main/docs/sandbox.md">Read the sandbox guide ↗</a>
+      </section>
+      <section id="install" aria-labelledby="install-heading">
+        <p class="label">Homebrew / macOS + Linux</p>
+        <h2 id="install-heading">Install Latchrun</h2>
+        <div class="copy-line"><code id="source">brew install niklas-heer/tap/latchrun</code><button class="button small" id="copy" hidden>Copy</button></div>
+        <span id="feedback" role="status"></span>
+        <p><a data-event="docs" href="https://github.com/niklas-heer/latchrun#try-it-without-a-vault">Try the same fake profile</a> in your terminal, then use <code>latchrun dashboard serve</code> to inspect the session.</p>
+        <a data-event="docs" class="text-link" href="https://github.com/niklas-heer/latchrun#install">Arch, Omarchy, Nix and binary downloads ↗</a>
+      </section>
+    </div>
+  </main>
+  <footer class="wrap">
+    <p>Daily totals count page views, approved runs, rejections, activity checks, install copies and clicks to docs or GitHub. Each counts once per page load. No cookies or command text.</p>
+    <a class="text-link" href="https://nheer.io/?v=1">More projects ↗</a>
+  </footer>
+</body>
+</html>

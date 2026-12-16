@@ -5,6 +5,7 @@
 <h1 align="center">Latchrun</h1>
 <p align="center"><strong>Scoped credentials. Persistent sessions. Controlled execution.</strong></p>
 <p align="center">
+  <a href="https://latchrun.nheer.io/#demo">Try the interactive demo</a> ·
   <a href="#install">Install</a> ·
   <a href="#try-it-without-a-vault">Quick start</a> ·
   <a href="docs/dashboard.md">Dashboard</a> ·
