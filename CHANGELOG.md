@@ -3,6 +3,14 @@
 Generated from [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 See [the release policy](docs/releasing.md) for versioning and compatibility.
 
+## [0.4.5](https://github.com/niklas-heer/latchrun/releases/tag/v0.4.5) - 2026-12-17
+
+This release changes a setting of the project website. The `latchrun` program works the same as in 0.4.4, so you can skip this upgrade. If you do upgrade, run `latchrun service start` to replace the old service. Restarting it ends its active sessions.
+
+### Maintenance
+
+- **website:** Allow [nheer.io](https://nheer.io), the author's site, to show the Latchrun website inside a frame for its project previews. Other sites still cannot embed it. ([4e2a1cf](https://github.com/niklas-heer/latchrun/commit/4e2a1cf))
+
 ## [0.4.4](https://github.com/niklas-heer/latchrun/releases/tag/v0.4.4) - 2026-12-16
 
 This release adds an interactive demo to the project website. The `latchrun` program works the same as in 0.4.3, so you can skip this upgrade. If you do upgrade, run `latchrun service start` to replace the old service. Restarting it ends its active sessions.
