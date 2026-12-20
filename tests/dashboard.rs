@@ -427,3 +427,131 @@ fn dashboard_terminates_cleanly_on_sigterm() {
     assert!(TcpStream::connect(&dashboard.authority).is_err());
     assert!(dashboard.cli(&["service", "status"]).status.success());
 }
+
+#[test]
+fn dashboard_manages_the_shared_cache_and_session_lifetime_without_values() {
+    let dashboard = Dashboard::start();
+    let profile = dashboard.runtime.join("cached.json");
+    fs::write(&profile,json!({"project":dashboard.runtime,"purpose":"dashboard cache fixture","provider":"fake","ttl_seconds":3600,"cache_ttl_seconds":3600,"credentials":{"TEST_SECRET":"fake://dashboard"},"commands":[{"executable":"/usr/bin/printenv","args":["TEST_SECRET"]}]}).to_string()).unwrap();
+    assert!(
+        dashboard
+            .cli(&[
+                "session",
+                "start",
+                "dashboard-cache",
+                "--profile",
+                profile.to_str().unwrap()
+            ])
+            .status
+            .success()
+    );
+    let empty = dashboard.get("/api/cache", true);
+    status(&empty, 200);
+    assert_eq!(json_body(&empty)["count"], 0);
+    assert!(
+        dashboard
+            .cli(&[
+                "run",
+                "dashboard-cache",
+                "--operation",
+                "cache-op",
+                "--",
+                "/usr/bin/printenv",
+                "TEST_SECRET",
+            ])
+            .status
+            .success()
+    );
+    let rejected = dashboard.get("/api/cache", false);
+    status(&rejected, 401);
+    assert!(!rejected.contains("TEST_SECRET"));
+    let cached = dashboard.get("/api/cache", true);
+    status(&cached, 200);
+    assert!(!cached.contains("latchrun-fake-dashboard"));
+    let data = json_body(&cached);
+    assert_eq!(data["count"], 1);
+    assert_eq!(data["secrets"][0]["env_name"], "TEST_SECRET");
+    assert!(data["secrets"][0].get("value").is_none());
+    assert!(data["secrets"][0]["remaining_seconds"].as_u64().unwrap() <= 3600);
+
+    let origin = format!("http://{}", dashboard.authority);
+    let week = r#"{"ttl_seconds":604800}"#;
+    status(&dashboard.post("/api/cache/extend", None, week), 403);
+    status(
+        &dashboard.post("/api/cache/extend", Some("http://attacker.example"), week),
+        403,
+    );
+    let unauthenticated = dashboard.raw(&format!("POST /api/cache/clear HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",dashboard.authority));
+    status(&unauthenticated, 401);
+    for body in [
+        r#"{"ttl_seconds":0}"#,
+        r#"{"ttl_seconds":2592001}"#,
+        r#"{"ttl_seconds":"604800"}"#,
+        r#"{"ttl_seconds":-1}"#,
+        r#"{"ttl_seconds":60,"unknown":"sensitive-malformed-input"}"#,
+        "{}",
+    ] {
+        let response = dashboard.post("/api/cache/extend", Some(&origin), body);
+        status(&response, 400);
+        assert!(!response.contains("sensitive-malformed-input"));
+    }
+    let extended = dashboard.post("/api/cache/extend", Some(&origin), week);
+    status(&extended, 200);
+    let data = json_body(&extended);
+    assert_eq!(data["status"], "extended");
+    assert_eq!(data["count"], 1);
+    assert_eq!(data["ttl_seconds"], 604_800);
+    let data = json_body(&dashboard.get("/api/cache", true));
+    assert!(data["secrets"][0]["remaining_seconds"].as_u64().unwrap() > 3600);
+
+    for body in [
+        r#"{"session":"dashboard-cache","ttl_seconds":0}"#,
+        r#"{"session":"dashboard-cache","ttl_seconds":2592001}"#,
+        r#"{"session":"dashboard-cache"}"#,
+        r#"{"session":"../escape","ttl_seconds":60}"#,
+        r#"{"session":"missing-session","ttl_seconds":60}"#,
+    ] {
+        status(
+            &dashboard.post("/api/session/extend", Some(&origin), body),
+            400,
+        );
+    }
+    let session_week = r#"{"session":"dashboard-cache","ttl_seconds":604800}"#;
+    status(
+        &dashboard.post("/api/session/extend", None, session_week),
+        403,
+    );
+    let extended = dashboard.post("/api/session/extend", Some(&origin), session_week);
+    status(&extended, 200);
+    assert!(!extended.contains("latchrun-fake-dashboard"));
+    let session: Value = serde_json::from_slice(
+        &dashboard
+            .cli(&["session", "status", "dashboard-cache"])
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(session["status"], "active");
+
+    for body in [
+        r#"{"target":""}"#,
+        r#"{"target":7}"#,
+        r#"{"target":"TEST_SECRET","unknown":true}"#,
+        "",
+    ] {
+        status(
+            &dashboard.post("/api/cache/clear", Some(&origin), body),
+            400,
+        );
+    }
+    status(
+        &dashboard.post("/api/cache/unknown", Some(&origin), "{}"),
+        404,
+    );
+    let other = dashboard.post("/api/cache/clear", Some(&origin), r#"{"target":"OTHER"}"#);
+    status(&other, 200);
+    assert_eq!(json_body(&other)["removed"], 0);
+    let cleared = dashboard.post("/api/cache/clear", Some(&origin), "{}");
+    status(&cleared, 200);
+    assert_eq!(json_body(&cleared)["removed"], 1);
+    assert_eq!(json_body(&dashboard.get("/api/cache", true))["count"], 0);
+}

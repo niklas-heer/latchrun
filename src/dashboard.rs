@@ -12,13 +12,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
 use crate::{
     client,
-    protocol::{Failure, Request, Response, random_id, validate_id},
+    protocol::{Failure, MAX_LIFETIME_SECONDS, Request, Response, random_id, validate_id},
 };
 
 const MAX_HEADER: usize = 16_384;
@@ -269,6 +269,7 @@ impl Dashboard {
             ("GET", "/api/events") => {
                 service_request(&self.runtime, &Request::Events { session: None })?
             }
+            ("GET", "/api/cache") => service_request(&self.runtime, &Request::CacheStatus {})?,
             ("GET", target) if target.starts_with("/api/analytics?days=") => {
                 let days = match target.strip_prefix("/api/analytics?days=") {
                     Some("1") => 1,
@@ -289,17 +290,22 @@ impl Dashboard {
                     },
                 )?
             }
-            ("POST", "/api/session/stop" | "/api/session/refresh") => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct SessionBody {
-                    session: String,
-                }
-                let body: SessionBody = serde_json::from_slice(&request.body).map_err(|_| {
-                    Failure::new("invalid_request", "Expected a session identifier.")
-                })?;
+            ("POST", target) => match self.mutate(target, &request.body)? {
+                Some(data) => data,
+                None => return Ok(HttpResponse::error(404)),
+            },
+            _ => return Ok(HttpResponse::error(404)),
+        };
+        Ok(HttpResponse::json(200, &data))
+    }
+
+    /// Runs one state-changing endpoint; `None` for unknown targets.
+    fn mutate(&self, target: &str, body: &[u8]) -> Result<Option<Value>, Failure> {
+        let query = match target {
+            "/api/session/stop" | "/api/session/refresh" => {
+                let body: SessionBody = parse(body, "Expected a session identifier.")?;
                 validate_id(&body.session)?;
-                let query = if request.target.ends_with("/stop") {
+                if target.ends_with("/stop") {
                     Request::Stop {
                         session: body.session,
                     }
@@ -307,12 +313,81 @@ impl Dashboard {
                     Request::Refresh {
                         session: body.session,
                     }
-                };
-                service_request(&self.runtime, &query)?
+                }
             }
-            _ => return Ok(HttpResponse::error(404)),
+            "/api/session/extend" => {
+                let body: SessionExtendBody =
+                    parse(body, "Expected a session identifier and ttl_seconds.")?;
+                validate_id(&body.session)?;
+                Request::Extend {
+                    session: body.session,
+                    ttl_seconds: lifetime(body.ttl_seconds)?,
+                }
+            }
+            "/api/cache/extend" => {
+                let body: CacheExtendBody = parse(body, "Expected ttl_seconds.")?;
+                Request::CacheExtend {
+                    ttl_seconds: lifetime(body.ttl_seconds)?,
+                }
+            }
+            "/api/cache/clear" => {
+                let body: CacheClearBody = parse(body, "Expected {} or a target.")?;
+                if body.target.as_ref().is_some_and(|target| {
+                    target.is_empty() || target.len() > 1024 || target.chars().any(char::is_control)
+                }) {
+                    return Err(Failure::new(
+                        "invalid_request",
+                        "Cache target must be a non-empty reference or environment name.",
+                    ));
+                }
+                Request::CacheClear {
+                    target: body.target,
+                }
+            }
+            _ => return Ok(None),
         };
-        Ok(HttpResponse::json(200, &data))
+        service_request(&self.runtime, &query).map(Some)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionBody {
+    session: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionExtendBody {
+    session: String,
+    ttl_seconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheExtendBody {
+    ttl_seconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheClearBody {
+    #[serde(default)]
+    target: Option<String>,
+}
+
+fn parse<T: DeserializeOwned>(body: &[u8], message: &str) -> Result<T, Failure> {
+    serde_json::from_slice(body).map_err(|_| Failure::new("invalid_request", message))
+}
+
+fn lifetime(ttl_seconds: u64) -> Result<u64, Failure> {
+    if (1..=MAX_LIFETIME_SECONDS).contains(&ttl_seconds) {
+        Ok(ttl_seconds)
+    } else {
+        Err(Failure::new(
+            "invalid_duration",
+            "ttl_seconds must be between 1 and 2592000 (30 days).",
+        ))
     }
 }
 

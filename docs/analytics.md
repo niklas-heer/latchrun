@@ -46,7 +46,7 @@ A command-admission persistence failure denies execution. A failure to persist a
 
 ## Upgrading a running service
 
-`service start` leaves a running service alone when it has the same version and its executable is unchanged on disk. Otherwise it stops that service and starts the new binary, preserving the runtime journal and selected data directory. `service status` shows `binary_replaced: true` after a package upgrade or rebuild replaced the file; until the restart, the old service keeps running commands on Linux. Restart the dashboard and MCP adapter too. Resume interrupted/stopped sessions explicitly with their profiles; no work is replayed.
+`service start` leaves a running service alone when it has the same version and its executable is unchanged on disk. When the version differs or the binary was replaced, it stops that service and starts the new binary only if the old service has no active sessions and no cached secrets. Otherwise it keeps the old service running, so active sessions and cached credentials survive, and prints a notice. Run `service restart` (or `service start --restart`) when you are ready to cut over; a restart clears the in-memory secret cache. Either way the runtime journal and selected data directory are preserved. `service status` shows `binary_replaced: true` after a package upgrade or rebuild replaced the file; until the restart, the old service keeps running commands on Linux. Restart the dashboard and MCP adapter too. Resume interrupted/stopped sessions explicitly with their profiles; no work is replayed.
 
 A build installed at a different path with an unchanged package version is not detected, so stop that service before starting the new one.
 

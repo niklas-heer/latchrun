@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -27,10 +27,10 @@ use crate::{
     execution::{self, Invocation},
     image::Installed,
     protocol::{
-        CommandScope, Failure, MAX_LIFETIME_SECONDS, Origin, Profile, Provider, Request, Response,
-        SessionGrant, random_id, read_frame, validate_id, write_frame,
+        CommandScope, CredentialSelection, Failure, MAX_LIFETIME_SECONDS, Origin, Profile,
+        Provider, Request, Response, SessionGrant, random_id, read_frame, validate_id, write_frame,
     },
-    providers::{Credentials, ResolvedEntry},
+    providers::{Credentials, INHERITED_SECRET_LIMIT, ResolvedEntry},
     worktree::{self, Workspace},
 };
 
@@ -40,14 +40,16 @@ const MAX_RUNNING: usize = 32;
 const MAX_CLIENTS: usize = 64;
 const MAX_EVENTS: usize = 512;
 const MAX_CACHED_SECRETS: usize = 256;
-const MAX_CACHED_BYTES: usize = 512 * 1024;
+const MAX_CACHED_BYTES: usize = INHERITED_SECRET_LIMIT;
 type Control = Arc<Mutex<Option<ChildStdin>>>;
 type Shared = Arc<Mutex<State>>;
+type InFlightSlot = Arc<(Mutex<bool>, Condvar)>;
 
 struct Session {
     id: String,
     name: String,
     profile: Profile,
+    profile_revision: u64,
     started: Moment,
     created_at: u64,
     status: &'static str,
@@ -56,10 +58,61 @@ struct Session {
 struct CachedSecret {
     value: Vec<u8>,
     env_name: String,
-    fetched: Moment,
-    fetched_at: u64,
+    original_fetched_at: u64,
+    renewed: Moment,
     ttl_seconds: u64,
     expires_at: u64,
+}
+
+impl CachedSecret {
+    const fn remaining(&self, now: Moment) -> Duration {
+        Duration::from_secs(self.ttl_seconds).saturating_sub(now.since(self.renewed))
+    }
+
+    const fn extend_at_least(&mut self, now: Moment, wall: u64, requested_ttl: u64) {
+        let remaining = self.remaining(now).as_secs();
+        if requested_ttl > remaining {
+            self.renewed = now;
+            self.ttl_seconds = requested_ttl;
+            self.expires_at = wall.saturating_add(requested_ttl);
+        }
+    }
+}
+
+struct ResolutionStamp {
+    provider: Provider,
+    cache_ttl_seconds: u64,
+    profile_revision: u64,
+    global_generation: u64,
+    key_generations: BTreeMap<String, u64>,
+}
+
+#[derive(Default)]
+struct CacheInsertOutcome {
+    skipped_full: bool,
+    skipped_invalidated: bool,
+}
+
+struct InFlightGuard {
+    state: Shared,
+    keys: Vec<(Provider, String)>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let slots: Vec<InFlightSlot> = {
+            let mut state = lock(&self.state);
+            self.keys
+                .drain(..)
+                .filter_map(|key| state.in_flight.remove(&key))
+                .collect()
+        };
+        for slot in slots {
+            let (done, condvar) = &*slot;
+            *lock(done) = true;
+            condvar.notify_all();
+        }
+    }
 }
 
 struct Operation {
@@ -93,7 +146,9 @@ struct State {
     sessions: BTreeMap<String, Session>,
     operations: BTreeMap<String, Operation>,
     secret_cache: BTreeMap<(Provider, String), CachedSecret>,
-    cache_generation: u64,
+    global_cache_generation: u64,
+    key_generations: BTreeMap<(Provider, String), u64>,
+    in_flight: BTreeMap<(Provider, String), InFlightSlot>,
     events: VecDeque<Value>,
     sequence: u64,
     denied: u64,
@@ -144,12 +199,23 @@ impl State {
 
     fn session_view(&self, id: &str) -> Value {
         self.sessions.get(id).map_or(Value::Null, |session| {
-            let operations: Vec<Value> = self.operations.iter()
+            let operations: Vec<Value> = self
+                .operations
+                .iter()
                 .filter(|(_, operation)| operation.session == id)
-                .map(|(id, operation)| operation.view(id)).collect();
-            json!({"id":session.id,"name":session.name,"status":session.status,
-                "created_at":session.created_at,"expires_at":session.created_at.saturating_add(session.profile.ttl_seconds),
-                "operations":operations})
+                .map(|(id, operation)| operation.view(id))
+                .collect();
+            json!({
+                "id": session.id,
+                "name": session.name,
+                "status": session.status,
+                "created_at": session.created_at,
+                "expires_at": session.created_at.saturating_add(session.profile.ttl_seconds),
+                "command_scope": session.profile.effective_command_scope(),
+                "inherit_cache": session.profile.inherit_cache,
+                "cache_ttl_seconds": session.profile.cache_ttl_seconds,
+                "operations": operations,
+            })
         })
     }
 
@@ -172,9 +238,8 @@ impl State {
     }
 
     fn expire(&mut self, now: Moment) {
-        self.secret_cache.retain(|_, secret| {
-            now.since(secret.fetched) < Duration::from_secs(secret.ttl_seconds)
-        });
+        self.secret_cache
+            .retain(|_, secret| !secret.remaining(now).is_zero());
         // Lifetimes count time asleep. An unattended session also honors the
         // wall-clock deadline it reported when granted.
         let wall_clock = timestamp();
@@ -197,7 +262,7 @@ impl State {
     fn shutdown(&mut self) {
         self.stopping = true;
         self.secret_cache.clear();
-        self.cache_generation = self.cache_generation.saturating_add(1);
+        self.global_cache_generation = self.global_cache_generation.saturating_add(1);
         let sessions: Vec<String> = self.sessions.keys().cloned().collect();
         for id in sessions {
             self.stop_session(&id, "stopped");
@@ -232,6 +297,7 @@ impl State {
             id: id.clone(),
             name,
             profile,
+            profile_revision: 1,
             started: Moment::now(),
             created_at: timestamp(),
             status: "active",
@@ -535,6 +601,7 @@ impl State {
                         ttl_seconds: session.ttl_seconds,
                         ..Profile::default()
                     },
+                    profile_revision: 0,
                     started: Moment::now(),
                     created_at: session.created_at,
                     status: match session.status.as_str() {
@@ -605,6 +672,7 @@ impl State {
             || profile.effective_command_scope() != CommandScope::Exact
             || profile.inherit_cache;
         entry.profile = profile;
+        entry.profile_revision = entry.profile_revision.saturating_add(1);
         entry.status = "active";
         entry.started = Moment::now();
         entry.created_at = timestamp();
@@ -633,6 +701,7 @@ impl State {
             || profile.effective_command_scope() != CommandScope::Exact
             || profile.inherit_cache;
         entry.profile = profile;
+        entry.profile_revision = entry.profile_revision.saturating_add(1);
         entry.started = Moment::now();
         entry.created_at = timestamp();
         self.record("reloaded", Some(&id), None);
@@ -640,6 +709,120 @@ impl State {
             self.record("access_widened", Some(&id), None);
         }
         Ok(self.session_view(&id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn up(
+        &mut self,
+        name: String,
+        mut profile: Profile,
+        replace_profile: bool,
+        ttl_override: Option<u64>,
+        scope_override: Option<CommandScope>,
+        inherit_override: Option<bool>,
+        warm_override: Option<bool>,
+        unattended: bool,
+        extra_secrets: BTreeMap<String, String>,
+    ) -> Result<Value, Failure> {
+        validate_id(&name)?;
+        let existing_id = self.session_id(&name).ok();
+        let Some(id) = existing_id else {
+            let view = self.start(name, profile)?;
+            return Ok(json!({"action": "started", "session": view}));
+        };
+        let status = self.sessions.get(&id).map(|entry| entry.status);
+        if status != Some("active") {
+            let view = self.resume(&id, profile)?;
+            return Ok(json!({"action": "resumed", "session": view}));
+        }
+        if replace_profile {
+            self.protect_runtime(&mut profile)?;
+            profile.validate()?;
+            let unchanged = self
+                .sessions
+                .get(&id)
+                .is_some_and(|entry| entry.profile == profile);
+            if unchanged {
+                return Ok(json!({"action": "unchanged", "session": self.session_view(&id)}));
+            }
+            let view = self.reload(&id, profile)?;
+            return Ok(json!({"action": "reloaded", "session": view}));
+        }
+        let mut candidate = self
+            .sessions
+            .get(&id)
+            .ok_or_else(|| Failure::new("unknown_session", "Session not found."))?
+            .profile
+            .clone();
+        if let Some(seconds) = ttl_override {
+            candidate.ttl_seconds = seconds;
+            candidate.cache_ttl_seconds = seconds;
+        }
+        if let Some(scope) = scope_override {
+            candidate.command_scope = scope;
+            candidate.grant.command_scope = scope;
+        }
+        if let Some(inherit) = inherit_override {
+            candidate.inherit_cache = inherit;
+        }
+        if let Some(warm) = warm_override {
+            candidate.warm_on_start = warm;
+        }
+        if unattended {
+            candidate.grant.unattended = true;
+        }
+        if !extra_secrets.is_empty() {
+            if candidate.credentials.is_empty() {
+                candidate.provider = profile.provider;
+                candidate.op_path = profile.op_path;
+                candidate.provider_path = profile.provider_path;
+            }
+            for (key, reference) in extra_secrets {
+                candidate.credentials.insert(key, reference);
+            }
+        }
+        self.protect_runtime(&mut candidate)?;
+        candidate.validate()?;
+        let unchanged = self
+            .sessions
+            .get(&id)
+            .is_some_and(|entry| entry.profile == candidate)
+            && ttl_override.is_none();
+        if unchanged {
+            return Ok(json!({"action": "unchanged", "session": self.session_view(&id)}));
+        }
+        let view = self.reload(&id, candidate)?;
+        if let Some(seconds) = ttl_override {
+            self.extend_session_cached_secrets(&id, seconds);
+        }
+        Ok(json!({"action": "updated", "session": view}))
+    }
+
+    fn extend_session_cached_secrets(&mut self, id: &str, ttl_seconds: u64) {
+        let Some((provider, cache_enabled, references)) = self.sessions.get(id).map(|entry| {
+            (
+                entry.profile.provider,
+                entry.profile.cache_ttl_seconds > 0,
+                entry
+                    .profile
+                    .credentials
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        }) else {
+            return;
+        };
+        if !cache_enabled {
+            return;
+        }
+        let now = Moment::now();
+        let wall = timestamp();
+        for reference in references {
+            if let Some(secret) = self.secret_cache.get_mut(&(provider, reference)) {
+                secret.extend_at_least(now, wall, ttl_seconds);
+            }
+        }
     }
 
     fn extend(&mut self, session: &str, ttl_seconds: u64) -> Result<Value, Failure> {
@@ -652,7 +835,7 @@ impl State {
         let id = self.session_id(session)?;
         let now = Moment::now();
         let wall = timestamp();
-        let (provider, references) = {
+        {
             let entry = self
                 .sessions
                 .get_mut(&id)
@@ -669,25 +852,8 @@ impl State {
             if entry.profile.cache_ttl_seconds > 0 {
                 entry.profile.cache_ttl_seconds = ttl_seconds;
             }
-            (
-                entry.profile.provider,
-                entry
-                    .profile
-                    .credentials
-                    .values()
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let expires_at = wall.saturating_add(ttl_seconds);
-        for reference in references {
-            if let Some(secret) = self.secret_cache.get_mut(&(provider, reference)) {
-                secret.fetched = now;
-                secret.fetched_at = wall;
-                secret.ttl_seconds = ttl_seconds;
-                secret.expires_at = expires_at;
-            }
         }
+        self.extend_session_cached_secrets(&id, ttl_seconds);
         self.record("extended", Some(&id), None);
         self.inspect(&id)
     }
@@ -708,8 +874,9 @@ impl State {
             .unwrap_or_default();
         for key in keys {
             self.secret_cache.remove(&key);
+            let generation = self.key_generations.entry(key).or_insert(0);
+            *generation = generation.saturating_add(1);
         }
-        self.cache_generation = self.cache_generation.saturating_add(1);
         self.record("cache_cleared", Some(&id), None);
         Ok(json!({"status":"cleared","session":id}))
     }
@@ -720,21 +887,25 @@ impl State {
             .secret_cache
             .iter()
             .map(|((provider, reference), secret)| {
-                let remaining = Duration::from_secs(secret.ttl_seconds)
-                    .saturating_sub(now.since(secret.fetched))
-                    .as_secs();
                 json!({
                     "provider": provider,
                     "reference": reference,
                     "env_name": secret.env_name,
-                    "fetched_at": secret.fetched_at,
+                    "fetched_at": secret.original_fetched_at,
                     "expires_at": secret.expires_at,
                     "ttl_seconds": secret.ttl_seconds,
-                    "remaining_seconds": remaining,
+                    "remaining_seconds": secret.remaining(now).as_secs(),
                 })
             })
             .collect();
-        json!({"count": secrets.len(), "secrets": secrets})
+        let used_bytes: usize = self.secret_cache.values().map(|s| s.value.len()).sum();
+        json!({
+            "count": secrets.len(),
+            "max_count": MAX_CACHED_SECRETS,
+            "used_bytes": used_bytes,
+            "max_bytes": MAX_CACHED_BYTES,
+            "secrets": secrets,
+        })
     }
 
     fn cache_extend(&mut self, ttl_seconds: u64) -> Result<Value, Failure> {
@@ -746,12 +917,10 @@ impl State {
         }
         let now = Moment::now();
         let wall = timestamp();
-        let expires_at = wall.saturating_add(ttl_seconds);
+        let mut earliest: Option<u64> = None;
         for secret in self.secret_cache.values_mut() {
-            secret.fetched = now;
-            secret.fetched_at = wall;
-            secret.ttl_seconds = ttl_seconds;
-            secret.expires_at = expires_at;
+            secret.extend_at_least(now, wall, ttl_seconds);
+            earliest = Some(earliest.map_or(secret.expires_at, |cur| cur.min(secret.expires_at)));
         }
         let count = self.secret_cache.len();
         self.record("cache_extended", None, None);
@@ -759,37 +928,76 @@ impl State {
             "status": "extended",
             "count": count,
             "ttl_seconds": ttl_seconds,
-            "expires_at": expires_at,
+            "expires_at": earliest.unwrap_or_else(|| wall.saturating_add(ttl_seconds)),
         }))
     }
 
     fn cache_clear(&mut self, target: Option<&str>) -> Value {
         let before = self.secret_cache.len();
         if let Some(query) = target {
-            self.secret_cache
-                .retain(|(_, reference), secret| reference != query && secret.env_name != query);
+            let matching: Vec<(Provider, String)> = self
+                .secret_cache
+                .iter()
+                .filter(|((_, reference), secret)| reference == query || secret.env_name == query)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in matching {
+                self.secret_cache.remove(&key);
+                let generation = self.key_generations.entry(key).or_insert(0);
+                *generation = generation.saturating_add(1);
+            }
         } else {
             self.secret_cache.clear();
+            self.global_cache_generation = self.global_cache_generation.saturating_add(1);
         }
         let removed = before.saturating_sub(self.secret_cache.len());
-        self.cache_generation = self.cache_generation.saturating_add(1);
         self.record("cache_cleared", None, None);
         json!({"status": "cleared", "removed": removed, "remaining": self.secret_cache.len()})
+    }
+
+    fn inherited_cache_entries<'a>(
+        &'a self,
+        profile: &Profile,
+    ) -> BTreeMap<&'a str, &'a CachedSecret> {
+        if !profile.inherit_cache {
+            return BTreeMap::new();
+        }
+        let mut entries: Vec<(&(Provider, String), &CachedSecret)> =
+            self.secret_cache.iter().collect();
+        entries.sort_by(|(k1, a), (k2, b)| {
+            a.original_fetched_at
+                .cmp(&b.original_fetched_at)
+                .then_with(|| k1.cmp(k2))
+        });
+        let mut by_name: BTreeMap<&'a str, &'a CachedSecret> = BTreeMap::new();
+        for (_, secret) in entries {
+            let name = secret.env_name.as_str();
+            if profile.environment.contains_key(name)
+                || profile.credentials.contains_key(name)
+                || (profile.git_https.is_some() && name.starts_with("GIT_"))
+            {
+                continue;
+            }
+            by_name.insert(name, secret);
+        }
+        by_name
     }
 
     fn prepare_credentials(
         &self,
         profile: &Profile,
-        required: &BTreeMap<String, String>,
+        selection: &CredentialSelection,
     ) -> (Credentials, BTreeMap<String, String>) {
         let mut cached = Credentials::new();
-        if profile.inherit_cache {
-            let mut entries: Vec<&CachedSecret> = self.secret_cache.values().collect();
-            entries.sort_by_key(|entry| entry.fetched_at);
-            for entry in entries {
-                cached.insert(entry.env_name.clone(), entry.value.clone());
+        let required = match selection {
+            CredentialSelection::Subset(subset) => subset,
+            CredentialSelection::All(declared) => {
+                for (name, secret) in self.inherited_cache_entries(profile) {
+                    cached.insert(name.to_owned(), secret.value.clone());
+                }
+                declared
             }
-        }
+        };
         let mut missing = BTreeMap::new();
         for (name, reference) in required {
             if profile.cache_ttl_seconds > 0
@@ -804,6 +1012,92 @@ impl State {
             }
         }
         (cached, missing)
+    }
+
+    fn resolution_stamp(
+        &self,
+        profile: &Profile,
+        profile_revision: u64,
+        missing: &BTreeMap<String, String>,
+    ) -> ResolutionStamp {
+        let key_generations = missing
+            .values()
+            .map(|reference| {
+                let generation = self
+                    .key_generations
+                    .get(&(profile.provider, reference.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                (reference.clone(), generation)
+            })
+            .collect();
+        ResolutionStamp {
+            provider: profile.provider,
+            cache_ttl_seconds: profile.cache_ttl_seconds,
+            profile_revision,
+            global_generation: self.global_cache_generation,
+            key_generations,
+        }
+    }
+
+    fn ready(&self, session: &str) -> Result<Value, Failure> {
+        let id = self.session_id(session)?;
+        let Some(entry) = self.sessions.get(&id) else {
+            return Err(Failure::new("unknown_session", "Session not found."));
+        };
+        let now = Moment::now();
+        let remaining_seconds = if entry.status == "active" {
+            Duration::from_secs(entry.profile.ttl_seconds)
+                .saturating_sub(now.since(entry.started))
+                .as_secs()
+        } else {
+            0
+        };
+        let mut declared = Vec::new();
+        let mut cached_names = Vec::new();
+        let mut missing_names = Vec::new();
+        let mut earliest_expiry: Option<u64> = None;
+        let mut min_remaining: Option<u64> = None;
+        for (name, reference) in &entry.profile.credentials {
+            declared.push(name.clone());
+            if entry.profile.cache_ttl_seconds > 0
+                && let Some(secret) = self
+                    .secret_cache
+                    .get(&(entry.profile.provider, reference.clone()))
+            {
+                cached_names.push(name.clone());
+                earliest_expiry =
+                    Some(earliest_expiry.map_or(secret.expires_at, |c| c.min(secret.expires_at)));
+                let rem = secret.remaining(now).as_secs();
+                min_remaining = Some(min_remaining.map_or(rem, |c| c.min(rem)));
+            } else {
+                missing_names.push(name.clone());
+            }
+        }
+        let mut inherited_names = Vec::new();
+        for (name, secret) in self.inherited_cache_entries(&entry.profile) {
+            inherited_names.push(name.to_owned());
+            earliest_expiry =
+                Some(earliest_expiry.map_or(secret.expires_at, |c| c.min(secret.expires_at)));
+            let rem = secret.remaining(now).as_secs();
+            min_remaining = Some(min_remaining.map_or(rem, |c| c.min(rem)));
+        }
+        Ok(json!({
+            "session": id,
+            "name": entry.name,
+            "status": entry.status,
+            "ready": entry.status == "active" && missing_names.is_empty(),
+            "remaining_seconds": remaining_seconds,
+            "expires_at": entry.created_at.saturating_add(entry.profile.ttl_seconds),
+            "command_scope": entry.profile.effective_command_scope(),
+            "inherit_cache": entry.profile.inherit_cache,
+            "declared": declared,
+            "cached": cached_names,
+            "inherited": inherited_names,
+            "missing": missing_names,
+            "earliest_cache_expires_at": earliest_expiry,
+            "cache_remaining_seconds": min_remaining,
+        }))
     }
 
     fn prune(&mut self, keep: usize) -> Result<Value, Failure> {
@@ -861,9 +1155,7 @@ impl State {
             environment.push(item);
         }
         let mut earliest_expiry: Option<u64> = None;
-        let mut seen_names = BTreeSet::new();
         for (name, reference) in &entry.profile.credentials {
-            seen_names.insert(name.clone());
             let cached_expiry = (entry.profile.cache_ttl_seconds > 0)
                 .then(|| {
                     self.secret_cache
@@ -883,28 +1175,17 @@ impl State {
                 "expires_at": cached_expiry,
             }));
         }
-        if entry.profile.inherit_cache {
-            let mut inherited: Vec<&CachedSecret> = self.secret_cache.values().collect();
-            inherited.sort_by_key(|secret| secret.fetched_at);
-            let mut by_name: BTreeMap<&str, &CachedSecret> = BTreeMap::new();
-            for secret in inherited {
-                if !seen_names.contains(&secret.env_name) {
-                    by_name.insert(&secret.env_name, secret);
-                }
-            }
-            for (name, secret) in by_name {
-                earliest_expiry = Some(
-                    earliest_expiry.map_or(secret.expires_at, |cur| cur.min(secret.expires_at)),
-                );
-                environment.push(json!({
-                    "name": name,
-                    "source": "shared_cache",
-                    "declared": false,
-                    "presence": "cached",
-                    "precedence": 2,
-                    "expires_at": secret.expires_at,
-                }));
-            }
+        for (name, secret) in self.inherited_cache_entries(&entry.profile) {
+            earliest_expiry =
+                Some(earliest_expiry.map_or(secret.expires_at, |cur| cur.min(secret.expires_at)));
+            environment.push(json!({
+                "name": name,
+                "source": "shared_cache",
+                "declared": false,
+                "presence": "cached",
+                "precedence": 2,
+                "expires_at": secret.expires_at,
+            }));
         }
         if entry.profile.ssh_auth_sock.is_some() {
             environment.push(
@@ -932,30 +1213,43 @@ impl State {
     fn cache_resolved_entries(
         &mut self,
         session: &str,
-        generation: u64,
+        stamp: &ResolutionStamp,
         entries: Vec<ResolvedEntry>,
-    ) {
+    ) -> CacheInsertOutcome {
         self.expire(Moment::now());
-        if self.cache_generation != generation {
-            return;
+        let mut outcome = CacheInsertOutcome::default();
+        if self.global_cache_generation != stamp.global_generation {
+            outcome.skipped_invalidated = true;
+            return outcome;
         }
-        let Some((provider, ttl_seconds)) = self
-            .sessions
-            .get(session)
-            .filter(|entry| entry.status == "active" && entry.profile.cache_ttl_seconds > 0)
-            .map(|entry| (entry.profile.provider, entry.profile.cache_ttl_seconds))
-        else {
-            return;
-        };
+        let still_matches = self.sessions.get(session).is_some_and(|entry| {
+            entry.status == "active"
+                && entry.profile_revision == stamp.profile_revision
+                && stamp.cache_ttl_seconds > 0
+        });
+        if !still_matches {
+            outcome.skipped_invalidated = true;
+            return outcome;
+        }
         let now = Moment::now();
         let wall = timestamp();
-        let expires_at = wall.saturating_add(ttl_seconds);
+        let expires_at = wall.saturating_add(stamp.cache_ttl_seconds);
         let mut stored = false;
         for item in entries {
             if item.value.is_empty() || item.value.len() > crate::providers::SECRET_LIMIT {
                 continue;
             }
-            let key = (provider, item.reference);
+            let key = (stamp.provider, item.reference.clone());
+            let expected_gen = stamp
+                .key_generations
+                .get(&item.reference)
+                .copied()
+                .unwrap_or(0);
+            let current_gen = self.key_generations.get(&key).copied().unwrap_or(0);
+            if current_gen != expected_gen {
+                outcome.skipped_invalidated = true;
+                continue;
+            }
             let existing_len = self.secret_cache.get(&key).map_or(0, |old| old.value.len());
             let current_bytes: usize = self.secret_cache.values().map(|old| old.value.len()).sum();
             let projected_bytes = current_bytes
@@ -965,6 +1259,7 @@ impl State {
             if (adding_new && self.secret_cache.len() >= MAX_CACHED_SECRETS)
                 || projected_bytes > MAX_CACHED_BYTES
             {
+                outcome.skipped_full = true;
                 continue;
             }
             self.secret_cache.insert(
@@ -972,9 +1267,9 @@ impl State {
                 CachedSecret {
                     value: item.value,
                     env_name: item.env_name,
-                    fetched: now,
-                    fetched_at: wall,
-                    ttl_seconds,
+                    original_fetched_at: wall,
+                    renewed: now,
+                    ttl_seconds: stamp.cache_ttl_seconds,
                     expires_at,
                 },
             );
@@ -983,6 +1278,7 @@ impl State {
         if stored {
             self.record("credentials_cached", Some(session), None);
         }
+        outcome
     }
 }
 
@@ -1026,6 +1322,28 @@ fn dispatch(state: &mut State, request: Request) -> Result<Value, Failure> {
         Request::Refresh { session } => state.refresh(&session),
         Request::Resume { session, profile } => state.resume(&session, profile),
         Request::Reload { session, profile } => state.reload(&session, profile),
+        Request::Up {
+            name,
+            profile,
+            replace_profile,
+            ttl_override,
+            scope_override,
+            inherit_override,
+            warm_override,
+            unattended,
+            extra_secrets,
+        } => state.up(
+            name,
+            profile,
+            replace_profile,
+            ttl_override,
+            scope_override,
+            inherit_override,
+            warm_override,
+            unattended,
+            extra_secrets,
+        ),
+        Request::Ready { session } => state.ready(&session),
         Request::Extend {
             session,
             ttl_seconds,
@@ -1114,7 +1432,40 @@ fn admit_run(
     working_dir: Option<&Path>,
     origin: Origin,
 ) -> Result<String, Failure> {
-    normalize_executable(&mut invocation.argv)?;
+    let profile_for_resolve = {
+        let mut state = lock(state);
+        state.expire(Moment::now());
+        validate_id(operation)?;
+        let id = state.session_id(session)?;
+        if state.used_operations.contains(operation) {
+            return Err(Failure::new(
+                "duplicate_operation",
+                "Operation ID was already used; inspect its status and do not replay it.",
+            ));
+        }
+        let entry = state
+            .sessions
+            .get(&id)
+            .ok_or_else(|| Failure::new("unknown_session", "Session history is unavailable."))?;
+        if entry.status != "active" || state.stopping {
+            return Err(Failure::new(
+                "session_inactive",
+                "Session is stopped or expired.",
+            ));
+        }
+        let cloned = entry.profile.clone();
+        drop(state);
+        cloned
+    };
+    let first = invocation
+        .argv
+        .first_mut()
+        .ok_or_else(|| Failure::new("policy_denied", "Command argv cannot be empty."))?;
+    let resolved = profile_for_resolve.resolve_executable(first)?;
+    resolved
+        .to_str()
+        .ok_or_else(|| Failure::new("policy_denied", "Executable path is not valid UTF-8."))?
+        .clone_into(first);
     let argv = &invocation.argv;
     let admitted = working_dir
         .map(|requested| admit_workspace(state, session, operation, argv, requested))
@@ -1139,25 +1490,148 @@ fn admit_run(
     Ok(id)
 }
 
+fn wait_for_in_flight(slots: &[InFlightSlot], timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    for slot in slots {
+        let (done, condvar) = &**slot;
+        let mut guard = lock(done);
+        while !*guard {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                drop(guard);
+                return;
+            };
+            if remaining.is_zero() {
+                drop(guard);
+                return;
+            }
+            let (next, wait_res) = condvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next;
+            if wait_res.timed_out() {
+                drop(guard);
+                return;
+            }
+        }
+        drop(guard);
+    }
+}
+
+struct ClaimedResolution {
+    profile: Profile,
+    cached: Credentials,
+    missing: BTreeMap<String, String>,
+    stamp: ResolutionStamp,
+    guard: Option<InFlightGuard>,
+}
+
+fn claim_in_flight(
+    state: &Shared,
+    session_id: &str,
+    selection_argv: Option<&[String]>,
+    extend_cached_to_profile_ttl: bool,
+) -> Result<ClaimedResolution, Failure> {
+    let inactive = || Failure::new("session_inactive", "Session is stopped or expired.");
+    loop {
+        let wait_action: Result<ClaimedResolution, (Vec<InFlightSlot>, Duration)> = {
+            let mut st = lock(state);
+            st.expire(Moment::now());
+            let (profile, profile_revision) = st
+                .sessions
+                .get(session_id)
+                .filter(|s| s.status == "active" && !st.stopping)
+                .map(|s| (s.profile.clone(), s.profile_revision))
+                .ok_or_else(inactive)?;
+            let selection = selection_argv.map_or_else(
+                || CredentialSelection::All(profile.credentials.clone()),
+                |argv| profile.credential_selection(argv),
+            );
+            if extend_cached_to_profile_ttl && profile.cache_ttl_seconds > 0 {
+                st.extend_session_cached_secrets(session_id, profile.cache_ttl_seconds);
+            }
+            let (cached, missing) = st.prepare_credentials(&profile, &selection);
+            if profile.cache_ttl_seconds == 0 || missing.is_empty() {
+                let stamp = st.resolution_stamp(&profile, profile_revision, &missing);
+                drop(st);
+                Ok(ClaimedResolution {
+                    profile,
+                    cached,
+                    missing,
+                    stamp,
+                    guard: None,
+                })
+            } else {
+                let waiting: Vec<InFlightSlot> = missing
+                    .values()
+                    .filter_map(|reference| {
+                        st.in_flight
+                            .get(&(profile.provider, reference.clone()))
+                            .cloned()
+                    })
+                    .collect();
+                if waiting.is_empty() {
+                    let mut claimed = Vec::new();
+                    for reference in missing.values() {
+                        let key = (profile.provider, reference.clone());
+                        if !st.in_flight.contains_key(&key) {
+                            st.in_flight
+                                .insert(key.clone(), Arc::new((Mutex::new(false), Condvar::new())));
+                            claimed.push(key);
+                        }
+                    }
+                    let stamp = st.resolution_stamp(&profile, profile_revision, &missing);
+                    drop(st);
+                    Ok(ClaimedResolution {
+                        profile,
+                        cached,
+                        missing,
+                        stamp,
+                        guard: Some(InFlightGuard {
+                            state: Arc::clone(state),
+                            keys: claimed,
+                        }),
+                    })
+                } else {
+                    drop(st);
+                    let wait_budget =
+                        Duration::from_secs(profile.provider_timeout_secs().saturating_add(5));
+                    Err((waiting, wait_budget))
+                }
+            }
+        };
+        match wait_action {
+            Ok(ready) => return Ok(ready),
+            Err((slots, budget)) => wait_for_in_flight(&slots, budget),
+        }
+    }
+}
+
 fn launch(
     state: &Shared,
     session: &str,
     operation: &str,
     invocation: &Invocation,
-) -> Result<(Child, ChildStdout, u64), Failure> {
+) -> Result<(Child, ChildStdout, ResolutionStamp, Option<InFlightGuard>), Failure> {
+    let ClaimedResolution {
+        profile,
+        cached: cached_creds,
+        missing: missing_creds,
+        stamp,
+        guard,
+    } = claim_in_flight(state, session, Some(&invocation.argv), false)?;
     let mut state = lock(state);
     state.expire(Moment::now());
-    let profile = state
+    if !state
         .sessions
         .get(session)
-        .filter(|s| s.status == "active" && !state.stopping)
-        .ok_or_else(|| Failure::new("session_inactive", "Session is stopped or expired."))?
-        .profile
-        .clone();
-    let required = profile.required_credentials(&invocation.argv);
-    let (cached_creds, missing_creds) = state.prepare_credentials(&profile, &required);
-    // spawn only starts a guardian; provider resolution happens after this lock is released.
-    let cache = if required.is_empty() && cached_creds.is_empty() {
+        .is_some_and(|s| s.status == "active" && !state.stopping)
+    {
+        return Err(Failure::new(
+            "session_inactive",
+            "Session is stopped or expired.",
+        ));
+    }
+    let cache = if cached_creds.is_empty() && missing_creds.is_empty() {
         "none"
     } else if profile.cache_ttl_seconds == 0 && !profile.inherit_cache {
         "disabled"
@@ -1170,7 +1644,6 @@ fn launch(
         op.cache = cache.into();
     }
     state.persist()?;
-    let generation = state.cache_generation;
     let cached_arg = (!cached_creds.is_empty()).then_some(cached_creds);
     let worker = execution::spawn(&profile, invocation, cached_arg, missing_creds)?;
     if let Some(op) = state.operations.get_mut(operation) {
@@ -1178,7 +1651,7 @@ fn launch(
         *lock(&op.control) = Some(worker.control);
     }
     drop(state);
-    Ok((worker.child, worker.output, generation))
+    Ok((worker.child, worker.output, stamp, guard))
 }
 
 fn run_operation(
@@ -1189,7 +1662,7 @@ fn run_operation(
     invocation: &Invocation,
 ) {
     let worker = launch(state, session, operation, invocation);
-    let (mut child, output, generation) = match worker {
+    let (mut child, output, stamp, mut in_flight_guard) = match worker {
         Ok(worker) => worker,
         Err(error) => {
             lock(state).finish(operation, "failed", None);
@@ -1208,9 +1681,10 @@ fn run_operation(
     loop {
         let frame = read_frame::<_, execution::WorkerFrame>(&mut output);
         if let Ok(execution::WorkerFrame::Resolved { entries }) = frame {
-            lock(state).cache_resolved_entries(session, generation, entries);
+            lock(state).cache_resolved_entries(session, &stamp, entries);
             continue;
         }
+        drop(in_flight_guard.take());
         match frame.map(|frame| match frame {
             execution::WorkerFrame::Output { response } => response,
             execution::WorkerFrame::Resolved { .. } => Response::Error {
@@ -1266,57 +1740,109 @@ fn run_operation(
 }
 
 /// Fills any missing credentials for a session without running a command.
-/// Already-cached secrets are reused; the provider runs outside the state lock
-/// only for secrets missing or expired in the daemon cache.
+/// Already-cached secrets are reused (and extended to at least this session's
+/// cache TTL); concurrent callers share a single provider resolution.
 fn warm_credentials(state: &Shared, session: &str) -> Result<Value, Failure> {
     let inactive = || Failure::new("session_inactive", "Session is stopped or expired.");
-    let (id, worker, generation, already_cached, to_resolve) = {
-        let mut state = lock(state);
-        state.expire(Moment::now());
-        let id = state.session_id(session)?;
-        let profile = state
+    let id = {
+        let mut st = lock(state);
+        st.expire(Moment::now());
+        let id = st.session_id(session)?;
+        let (is_empty, cache_ttl) = st
             .sessions
             .get(&id)
-            .filter(|entry| entry.status == "active" && !state.stopping)
-            .ok_or_else(inactive)?
-            .profile
-            .clone();
-        if profile.credentials.is_empty() {
+            .filter(|entry| entry.status == "active" && !st.stopping)
+            .map(|entry| {
+                (
+                    entry.profile.credentials.is_empty(),
+                    entry.profile.cache_ttl_seconds,
+                )
+            })
+            .ok_or_else(inactive)?;
+        drop(st);
+        if is_empty {
             return Ok(json!({"status":"ready","session":id,"cached":0,"resolved":0}));
         }
-        if profile.cache_ttl_seconds == 0 {
+        if cache_ttl == 0 {
             return Err(Failure::new(
                 "cache_disabled",
                 "This session does not cache credentials.",
             ));
         }
-        let (cached_creds, missing_creds) =
-            state.prepare_credentials(&profile, &profile.credentials);
-        if missing_creds.is_empty() {
-            return Ok(json!({
-                "status": "ready",
-                "session": id,
-                "cached": cached_creds.len(),
-                "resolved": 0,
-            }));
-        }
-        let to_resolve = missing_creds.len();
-        let already_cached = profile.credentials.len().saturating_sub(to_resolve);
-        let generation = state.cache_generation;
-        let worker = execution::spawn_resolver(&profile, missing_creds)?;
-        drop(state);
-        (id, worker, generation, already_cached, to_resolve)
+        id
     };
+    let ClaimedResolution {
+        profile,
+        missing: missing_creds,
+        stamp,
+        guard,
+        ..
+    } = claim_in_flight(state, &id, None, true)?;
+    let to_resolve = missing_creds.len();
+    let already_cached = profile.credentials.len().saturating_sub(to_resolve);
+    if missing_creds.is_empty() {
+        return Ok(json!({
+            "status": "ready",
+            "session": id,
+            "cached": already_cached,
+            "resolved": 0,
+        }));
+    }
     let execution::Worker {
         mut child,
         control,
         output,
-    } = worker;
+    } = execution::spawn_resolver(&profile, missing_creds)?;
+    let (outcome, insert_outcome) = collect_resolver_output(state, &id, &stamp, output);
+    drop(control);
+    let _ = child.wait();
+    drop(guard);
+    outcome?;
+    let mut st = lock(state);
+    st.expire(Moment::now());
+    if st
+        .sessions
+        .get(&id)
+        .is_none_or(|entry| entry.status != "active")
+    {
+        return Err(inactive());
+    }
+    if insert_outcome.skipped_full {
+        return Err(Failure::new(
+            "cache_full",
+            "Daemon secret cache capacity reached; run 'latchrun cache clear' to free space.",
+        ));
+    }
+    if insert_outcome.skipped_invalidated {
+        return Err(Failure::new(
+            "cache_invalidated",
+            "Cache was cleared or session profile changed while credentials were resolving; retry warm.",
+        ));
+    }
+    st.persist()?;
+    drop(st);
+    Ok(json!({
+        "status": "ready",
+        "session": id,
+        "cached": already_cached,
+        "resolved": to_resolve,
+    }))
+}
+
+fn collect_resolver_output(
+    state: &Shared,
+    session_id: &str,
+    stamp: &ResolutionStamp,
+    output: ChildStdout,
+) -> (Result<(), Failure>, CacheInsertOutcome) {
     let mut output = BufReader::new(output);
+    let mut insert_outcome = CacheInsertOutcome::default();
     let outcome = loop {
         match read_frame::<_, execution::WorkerFrame>(&mut output) {
             Ok(execution::WorkerFrame::Resolved { entries }) => {
-                lock(state).cache_resolved_entries(&id, generation, entries);
+                let res = lock(state).cache_resolved_entries(session_id, stamp, entries);
+                insert_outcome.skipped_full |= res.skipped_full;
+                insert_outcome.skipped_invalidated |= res.skipped_invalidated;
             }
             Ok(execution::WorkerFrame::Output {
                 response: Response::Finished { exit_code: 0 },
@@ -1327,31 +1853,7 @@ fn warm_credentials(state: &Shared, session: &str) -> Result<Value, Failure> {
             _ => break Err(crate::providers::failure()),
         }
     };
-    // The guardian treats a closed control pipe as cancellation, so hold it until here.
-    drop(control);
-    let _ = child.wait();
-    outcome?;
-    let mut state = lock(state);
-    state.expire(Moment::now());
-    let still_ready = state.sessions.get(&id).is_some_and(|entry| {
-        entry.status == "active"
-            && entry.profile.credentials.values().all(|reference| {
-                state
-                    .secret_cache
-                    .contains_key(&(entry.profile.provider, reference.clone()))
-            })
-    });
-    if !still_ready {
-        return Err(inactive());
-    }
-    state.persist()?;
-    drop(state);
-    Ok(json!({
-        "status": "ready",
-        "session": id,
-        "cached": already_cached,
-        "resolved": to_resolve,
-    }))
+    (outcome, insert_outcome)
 }
 
 fn handle(state: &Shared, mut stream: UnixStream) {
@@ -1453,25 +1955,6 @@ fn handle(state: &Shared, mut stream: UnixStream) {
         let response = result.map_or_else(error_response, |data| Response::Ok { data });
         let _ = write_frame(&mut stream, &response);
     }
-}
-
-fn normalize_executable(argv: &mut [String]) -> Result<(), Failure> {
-    let denied = || {
-        Failure::new(
-            "policy_denied",
-            "Executable and arguments must exactly match an approved command.",
-        )
-    };
-    let executable = argv.first_mut().ok_or_else(denied)?;
-    if !Path::new(executable).is_absolute() {
-        return Err(denied());
-    }
-    let canonical = fs::canonicalize(&executable).map_err(|_| denied())?;
-    canonical
-        .to_str()
-        .ok_or_else(denied)?
-        .clone_into(executable);
-    Ok(())
 }
 
 struct SocketGuard(PathBuf);
@@ -1669,6 +2152,7 @@ mod tests {
                 id: "session".into(),
                 name: "work".into(),
                 profile,
+                profile_revision: 1,
                 started,
                 created_at: 1,
                 status: "active",
@@ -1709,8 +2193,8 @@ mod tests {
             CachedSecret {
                 value: b"fake".to_vec(),
                 env_name: "TOKEN".into(),
-                fetched: now,
-                fetched_at: 1,
+                original_fetched_at: 1,
+                renewed: now,
                 ttl_seconds: 5,
                 expires_at: 6,
             },

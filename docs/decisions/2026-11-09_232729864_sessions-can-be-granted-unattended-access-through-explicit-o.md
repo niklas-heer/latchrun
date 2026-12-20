@@ -41,6 +41,8 @@ Unattended sessions also expire by wall clock, because the monotonic clock can s
 
 Amended in part by: [Session and cache lifetimes count time asleep](2026-12-05_155137894_session-and-cache-lifetimes-count-time-asleep.md); every lifetime now uses a clock that keeps counting during sleep.
 
+Amended in part by: [Share daemon secret cache across sessions up to 30 days](2026-12-20_125332959_share-daemon-secret-cache-across-sessions-up-to-30-days.md); session and cache lifetimes now reach 30 days, the 900-second attended cache limit no longer applies, and `session refresh` removes the session's declared references from a cache that all sessions share.
+
 Agents can still clear the cache with `latchrun_refresh`, after which the next lookup needs the provider again. SSH agent signatures are not cached and follow the agent's own approval policy. Service restarts do not restore a grant; `session resume` requires the options again.
 
 Automated coverage uses the public CLI with file and fake providers. A live 1Password prompt at session start was not exercised by those tests.

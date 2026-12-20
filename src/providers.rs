@@ -14,7 +14,9 @@ use std::{
 };
 
 pub const SECRET_LIMIT: usize = 65_536;
-pub const INHERITED_SECRET_LIMIT: usize = 262_144;
+/// Matches the daemon's shared cache byte cap and fits safely inside the 1 MiB IPC frame
+/// even after JSON byte-array encoding.
+pub const INHERITED_SECRET_LIMIT: usize = 196_608;
 pub type Credentials = BTreeMap<String, Vec<u8>>;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -52,12 +54,16 @@ pub fn validate_values(credentials: &Credentials, limit: usize) -> Result<(), Fa
     Ok(())
 }
 
-pub fn resolve_partial(
+pub fn resolve_partial<F>(
     profile: &Profile,
     supervisor: &Supervisor,
     cached: Option<Credentials>,
     missing: &BTreeMap<String, String>,
-) -> Result<(Credentials, Vec<ResolvedEntry>), Failure> {
+    mut on_resolved: F,
+) -> Result<Credentials, Failure>
+where
+    F: FnMut(&ResolvedEntry) -> Result<(), Failure>,
+{
     let mut credentials = cached.unwrap_or_default();
     let limit = if profile.inherit_cache {
         INHERITED_SECRET_LIMIT
@@ -65,7 +71,7 @@ pub fn resolve_partial(
         SECRET_LIMIT
     };
     validate_values(&credentials, limit)?;
-    let mut newly_resolved = Vec::new();
+    let mut by_reference: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
     let mut resolved_total = 0_usize;
     let timeout = Duration::from_secs(profile.provider_timeout_secs());
     for (name, reference) in missing {
@@ -75,46 +81,56 @@ pub fn resolve_partial(
                 "Command execution was cancelled.",
             ));
         }
-        let value = match profile.provider {
-            Provider::Fake => reference
-                .strip_prefix("fake://")
-                .map(|name| format!("latchrun-fake-{name}").into_bytes())
-                .ok_or_else(failure)?,
-            Provider::OnePassword => read_provider(
-                profile.op_path.as_deref().ok_or_else(failure)?,
-                &["read", "--no-newline", reference],
-                supervisor,
-                timeout,
-            )?,
-            Provider::File => read_file(reference)?,
-            Provider::PasswordStore => {
-                let entry = pass_entry(reference)?;
-                let value = read_provider(
-                    profile.provider_path.as_deref().ok_or_else(failure)?,
-                    &["show", entry],
+        let (value, freshly_fetched) = if let Some(existing) = by_reference.get(reference.as_str())
+        {
+            (existing.clone(), false)
+        } else {
+            let value = match profile.provider {
+                Provider::Fake => reference
+                    .strip_prefix("fake://")
+                    .map(|name| format!("latchrun-fake-{name}").into_bytes())
+                    .ok_or_else(failure)?,
+                Provider::OnePassword => read_provider(
+                    profile.op_path.as_deref().ok_or_else(failure)?,
+                    &["read", "--no-newline", reference],
                     supervisor,
                     timeout,
-                )?;
-                value
-                    .split(|byte| *byte == b'\n')
-                    .next()
-                    .unwrap_or_default()
-                    .to_vec()
+                )?,
+                Provider::File => read_file(reference)?,
+                Provider::PasswordStore => {
+                    let entry = pass_entry(reference)?;
+                    let value = read_provider(
+                        profile.provider_path.as_deref().ok_or_else(failure)?,
+                        &["show", entry],
+                        supervisor,
+                        timeout,
+                    )?;
+                    value
+                        .split(|byte| *byte == b'\n')
+                        .next()
+                        .unwrap_or_default()
+                        .to_vec()
+                }
+            };
+            resolved_total = resolved_total.saturating_add(value.len());
+            if value.is_empty() || value.contains(&0) || resolved_total > SECRET_LIMIT {
+                return Err(failure());
             }
+            by_reference.insert(reference.as_str(), value.clone());
+            (value, true)
         };
-        resolved_total = resolved_total.saturating_add(value.len());
-        if value.is_empty() || value.contains(&0) || resolved_total > SECRET_LIMIT {
-            return Err(failure());
+        if freshly_fetched {
+            let entry = ResolvedEntry {
+                env_name: name.clone(),
+                reference: reference.clone(),
+                value: value.clone(),
+            };
+            on_resolved(&entry)?;
         }
-        newly_resolved.push(ResolvedEntry {
-            env_name: name.clone(),
-            reference: reference.clone(),
-            value: value.clone(),
-        });
         credentials.insert(name.clone(), value);
     }
     validate_values(&credentials, limit)?;
-    Ok((credentials, newly_resolved))
+    Ok(credentials)
 }
 
 fn pass_entry(reference: &str) -> Result<&str, Failure> {

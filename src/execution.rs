@@ -173,6 +173,7 @@ struct InputChunk {
 struct ProcessState {
     group: Option<Pid>,
     session: Option<Pid>,
+    command_deadline: Option<Instant>,
     cancellation: Option<Instant>,
     forced: bool,
     terminal: Option<Box<dyn MasterPty + Send>>,
@@ -184,6 +185,7 @@ impl Default for ProcessState {
         Self {
             group: None,
             session: None,
+            command_deadline: None,
             cancellation: None,
             forced: false,
             terminal: None,
@@ -204,11 +206,7 @@ pub struct Supervisor {
     input: Mutex<Option<mpsc::Receiver<InputChunk>>>,
 }
 impl Supervisor {
-    fn start(
-        input: BufReader<io::Stdin>,
-        timeout: Duration,
-        mode: InputMode,
-    ) -> Result<Self, Failure> {
+    fn start(input: BufReader<io::Stdin>, mode: InputMode) -> Result<Self, Failure> {
         let state = Arc::new(Mutex::new(ProcessState::default()));
         let done = Arc::new(AtomicBool::new(false));
         let interrupted = Arc::new(AtomicBool::new(false));
@@ -232,10 +230,12 @@ impl Supervisor {
         thread::Builder::new()
             .name("watchdog".into())
             .spawn(move || {
-                let start = Instant::now();
                 while !watchdog_done.load(Ordering::Acquire) {
                     let mut state = lock(&watchdog_state);
-                    if interrupted.load(Ordering::Acquire) || start.elapsed() >= timeout {
+                    let timed_out = state
+                        .command_deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline);
+                    if interrupted.load(Ordering::Acquire) || timed_out {
                         cancel(&mut state, Signal::SIGTERM);
                     }
                     if state
@@ -256,6 +256,9 @@ impl Supervisor {
             done,
             input: Mutex::new(Some(receiver)),
         })
+    }
+    fn start_command_timeout(&self, timeout: Duration) {
+        lock(&self.state).command_deadline = Some(Instant::now() + timeout);
     }
     fn spawn(&self, command: &mut Command) -> Result<Child, Failure> {
         let mut state = lock(&self.state);
@@ -540,18 +543,7 @@ pub fn worker_main() -> Result<(), Failure> {
     setrlimit(Resource::RLIMIT_CORE, 0, 0).map_err(|_| worker_failure())?;
     let mut input = BufReader::new(io::stdin());
     let mut spec: WorkerSpec = read_frame(&mut input)?;
-    let deadline_secs = if spec.resolve_only {
-        spec.profile
-            .timeout_seconds
-            .max(spec.profile.provider_timeout_secs())
-    } else {
-        spec.profile.timeout_seconds
-    };
-    let supervisor = Supervisor::start(
-        input,
-        Duration::from_secs(deadline_secs),
-        spec.invocation.input,
-    )?;
+    let supervisor = Supervisor::start(input, spec.invocation.input)?;
     let result = spec
         .profile
         .validate()
@@ -620,7 +612,7 @@ pub fn read_provider(
     let mut bytes = None;
     let result = loop {
         if supervisor.cancelled() {
-            break Err(providers::failure());
+            break Err(cancelled());
         }
         if start.elapsed() > timeout {
             break Err(providers::timeout_failure());
@@ -743,23 +735,28 @@ pub fn pty_exec_main() -> Result<(), Failure> {
 }
 
 fn execute(spec: &mut WorkerSpec, supervisor: &Supervisor) -> Result<i32, Failure> {
-    let (credentials, newly_resolved) = providers::resolve_partial(
+    let should_publish = spec.profile.cache_ttl_seconds > 0;
+    let credentials = providers::resolve_partial(
         &spec.profile,
         supervisor,
         spec.cached_credentials.take(),
         &spec.missing_credentials,
+        |entry| {
+            if should_publish {
+                write_frame(
+                    &mut io::stdout().lock(),
+                    &WorkerFrame::Resolved {
+                        entries: vec![entry.clone()],
+                    },
+                )?;
+            }
+            Ok(())
+        },
     )?;
-    if !newly_resolved.is_empty() && spec.profile.cache_ttl_seconds > 0 {
-        write_frame(
-            &mut io::stdout().lock(),
-            &WorkerFrame::Resolved {
-                entries: newly_resolved,
-            },
-        )?;
-    }
     if spec.resolve_only {
         return Ok(0);
     }
+    supervisor.start_command_timeout(Duration::from_secs(spec.profile.timeout_seconds));
     let invocation = &spec.invocation;
     if let Some(workspace) = &invocation.workspace {
         workspace.verify(&spec.profile)?;

@@ -94,14 +94,14 @@ impl Origin {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ShellConfig {
     pub executable: PathBuf,
     pub args: Vec<String>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GitHttps {
     pub host: String,
@@ -109,7 +109,7 @@ pub struct GitHttps {
     pub token_env: String,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CommandRule {
     pub executable: PathBuf,
@@ -167,7 +167,7 @@ pub struct SessionGrant {
     pub command_scope: CommandScope,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub project: PathBuf,
@@ -232,6 +232,16 @@ const fn default_timeout() -> u64 {
     300
 }
 
+/// How credentials should be resolved and delivered for one invocation.
+pub enum CredentialSelection {
+    /// A matching rule declared an explicit subset: controls both resolution and delivery
+    /// (inherited cache entries are not injected into this command).
+    Subset(BTreeMap<String, String>),
+    /// No per-rule restriction: resolve all declared session credentials (and inject
+    /// inherited cache entries if `inherit_cache` is enabled).
+    All(BTreeMap<String, String>),
+}
+
 impl Profile {
     #[must_use]
     pub const fn effective_command_scope(&self) -> CommandScope {
@@ -264,32 +274,66 @@ impl Profile {
         parts.join(":")
     }
 
-    /// Returns the subset of declared session credentials needed for `argv`.
-    /// When a matching command rule specifies `credentials`, only those entries
-    /// are resolved on demand; otherwise all declared session credentials apply.
+    /// Resolves `argv[0]` to a canonical executable path. Bare command names
+    /// (containing no `/`) are searched along `self.child_path()`; relative paths
+    /// containing `/` are rejected.
+    pub fn resolve_executable(&self, raw: &str) -> Result<PathBuf, Failure> {
+        let path = Path::new(raw);
+        if path.is_absolute() {
+            return executable_path(path).map_err(|_| {
+                Failure::new(
+                    "executable_not_found",
+                    "Executable does not exist or is not executable.",
+                )
+            });
+        }
+        if raw.is_empty() || raw.contains('/') || raw.contains('\0') {
+            return Err(Failure::new(
+                "executable_not_absolute",
+                "Executable must be an absolute path or a bare command name on the session PATH.",
+            ));
+        }
+        for dir in self.child_path().split(':') {
+            let candidate = Path::new(dir).join(raw);
+            if let Ok(resolved) = executable_path(&candidate) {
+                return Ok(resolved);
+            }
+        }
+        Err(Failure::new(
+            "executable_not_found",
+            "Command was not found on the session PATH (use an absolute path or configure extra_path).",
+        ))
+    }
+
+    /// Returns the first command rule matching `argv`, if any.
     #[must_use]
-    pub fn required_credentials(&self, argv: &[String]) -> BTreeMap<String, String> {
-        let Some((executable, arguments)) = argv.split_first() else {
-            return self.credentials.clone();
-        };
-        let Ok(path) = executable_path(Path::new(executable)) else {
-            return self.credentials.clone();
-        };
-        let matched = self
-            .commands
+    pub fn matching_rule(&self, argv: &[String]) -> Option<(usize, &CommandRule)> {
+        let (executable, arguments) = argv.split_first()?;
+        let path = executable_path(Path::new(executable)).ok()?;
+        self.commands
             .iter()
-            .find(|rule| rule.matches(&path, arguments));
-        let Some(names) = matched.and_then(|rule| rule.credentials.as_ref()) else {
-            return self.credentials.clone();
+            .enumerate()
+            .find(|(_, rule)| rule.matches(&path, arguments))
+    }
+
+    /// Returns how credentials should be resolved and delivered for `argv`.
+    #[must_use]
+    pub fn credential_selection(&self, argv: &[String]) -> CredentialSelection {
+        let Some((_, rule)) = self.matching_rule(argv) else {
+            return CredentialSelection::All(self.credentials.clone());
         };
-        names
+        let Some(names) = rule.credentials.as_ref() else {
+            return CredentialSelection::All(self.credentials.clone());
+        };
+        let subset = names
             .iter()
             .filter_map(|name| {
                 self.credentials
                     .get(name)
                     .map(|reference| (name.clone(), reference.clone()))
             })
-            .collect()
+            .collect();
+        CredentialSelection::Subset(subset)
     }
 
     pub fn validate(&mut self) -> Result<(), Failure> {
@@ -347,6 +391,11 @@ impl Profile {
                 "cache_ttl_seconds ({}) cannot exceed ttl_seconds ({}).",
                 self.cache_ttl_seconds, self.ttl_seconds
             )));
+        }
+        if self.warm_on_start && self.cache_ttl_seconds == 0 && !self.credentials.is_empty() {
+            return Err(invalid_profile_reason(
+                "warm_on_start requires cache_ttl_seconds > 0 when credentials are declared.",
+            ));
         }
         if self.purpose.is_empty() || self.purpose.len() > 256 {
             return Err(invalid_profile_reason(
@@ -767,6 +816,27 @@ pub enum Request {
     Reload {
         session: String,
         profile: Profile,
+    },
+    Up {
+        name: String,
+        profile: Profile,
+        #[serde(default)]
+        replace_profile: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_override: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope_override: Option<CommandScope>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inherit_override: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warm_override: Option<bool>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unattended: bool,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extra_secrets: BTreeMap<String, String>,
+    },
+    Ready {
+        session: String,
     },
     Extend {
         session: String,

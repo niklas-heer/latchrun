@@ -1080,24 +1080,33 @@ fn session_up_auto_starts_service_and_is_idempotent() {
     assert_eq!(view1["inherit_cache"], true);
     assert_eq!(view1["cache_ttl_seconds"], 604_800);
 
-    // Calling session up again on an active session reloads cleanly.
-    let up2 = run_cli(&[
-        "session",
-        "up",
-        "my-topic",
-        "--project",
-        project.to_str().unwrap(),
-        "--for",
-        "1w",
-    ]);
+    // Calling session up again on an active session is a no-op that preserves declared credentials.
+    let up2 = run_cli(&["session", "up", "my-topic"]);
     assert!(up2.status.success(), "{up2:?}");
+    let view2: Value = serde_json::from_slice(&up2.stdout).unwrap();
+    assert_eq!(view2["action"], "unchanged");
+    assert!(
+        view2["environment"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "TOKEN" && item["declared"] == true),
+        "repeated session up must preserve declared credentials: {view2}"
+    );
+
+    // session ready reports readiness without fetching secrets.
+    let ready = run_cli(&["session", "ready", "my-topic"]);
+    assert!(ready.status.success(), "{ready:?}");
+    let ready_json: Value = serde_json::from_slice(&ready.stdout).unwrap();
+    assert_eq!(ready_json["ready"], true);
+    assert_eq!(ready_json["declared"], json!(["TOKEN"]));
 
     // session list works as an alias for session status.
     let listed = run_cli(&["session", "list"]);
     assert!(listed.status.success(), "{listed:?}");
     assert!(String::from_utf8_lossy(&listed.stdout).contains("my-topic"));
 
-    // Stopping and calling session up resumes cleanly.
+    // Stopping and calling session up resumes cleanly (and preserves daemon cache).
     assert!(run_cli(&["session", "stop", "my-topic"]).status.success());
     let up3 = run_cli(&[
         "session",
@@ -1109,6 +1118,8 @@ fn session_up_auto_starts_service_and_is_idempotent() {
         "1w",
     ]);
     assert!(up3.status.success(), "{up3:?}");
+    let view3: Value = serde_json::from_slice(&up3.stdout).unwrap();
+    assert_eq!(view3["action"], "resumed");
 
     let _ = run_cli(&["service", "stop"]);
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -1117,4 +1128,361 @@ fn session_up_auto_starts_service_and_is_idempotent() {
     }
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&project);
+}
+
+#[test]
+fn concurrent_agents_deduplicate_cold_provider_resolution() {
+    let service = Service::start();
+    let log = service.root.join("singleflight.log");
+    let slow_pass = service.root.join("slow-counting-pass");
+    fs::write(
+        &slow_pass,
+        format!(
+            "#!/bin/sh\nsleep 0.4\nprintf '%s\\n' \"$2\" >> \"{}\"\nprintf 'shared-%s\\n' \"$2\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&slow_pass, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let script = "test \"$SHARED\" = shared-one && printf ok";
+    let mut profile = service.profile(script);
+    profile["provider"] = json!("password_store");
+    profile["provider_path"] = json!(&slow_pass);
+    profile["credentials"] = json!({"SHARED": "pass://one"});
+    let path = write_profile(&service, "sf.json", &profile);
+    for name in ["a1", "a2", "a3"] {
+        assert!(
+            captured(
+                &service,
+                &["session", "start", name, "--profile", &path, "--for", "1w"]
+            )
+            .status
+            .success()
+        );
+    }
+
+    let root = service.root.clone();
+    let handles: Vec<_> = ["a1", "a2", "a3"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let root = root.clone();
+            thread::spawn(move || {
+                Command::new(env!("CARGO_BIN_EXE_latchrun"))
+                    .env_clear()
+                    .arg("--runtime-dir")
+                    .arg(&root)
+                    .args([
+                        "run",
+                        name,
+                        "--operation",
+                        &format!("sf-{index}"),
+                        "--",
+                        "/bin/sh",
+                        "-c",
+                        script,
+                    ])
+                    .output()
+                    .unwrap()
+            })
+        })
+        .collect();
+    for handle in handles {
+        let output = handle.join().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"ok");
+    }
+    let calls: Vec<String> = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(calls, vec!["one"], "expected one shared provider call");
+}
+
+#[test]
+fn extend_and_warm_never_shorten_deadlines_and_respect_provider_budget() {
+    let service = Service::start();
+    let log = service.root.join("budget.log");
+    let pass_bin = service.root.join("delay-pass");
+    fs::write(
+        &pass_bin,
+        format!(
+            "#!/bin/sh\nsleep 1.2\nprintf '%s\\n' \"$2\" >> \"{}\"\nprintf 'val-%s\\n' \"$2\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&pass_bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Command timeout_seconds (1s) must not cut off a 1.2s provider lookup (provider_timeout_seconds: 5).
+    let script = "test \"$KEY\" = val-k && printf done";
+    let mut profile = service.profile(script);
+    profile["provider"] = json!("password_store");
+    profile["provider_path"] = json!(&pass_bin);
+    profile["timeout_seconds"] = json!(1);
+    profile["provider_timeout_seconds"] = json!(5);
+    profile["ttl_seconds"] = json!(60);
+    profile["cache_ttl_seconds"] = json!(60);
+    profile["credentials"] = json!({"KEY": "pass://k"});
+    let path = write_profile(&service, "budget.json", &profile);
+
+    assert!(
+        captured(&service, &["session", "start", "short", "--profile", &path])
+            .status
+            .success()
+    );
+    let ran = captured(
+        &service,
+        &[
+            "run",
+            "short",
+            "--operation",
+            "b1",
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ],
+    );
+    assert!(ran.status.success(), "{ran:?}");
+    assert_eq!(ran.stdout, b"done");
+
+    let initial_cache: Value =
+        serde_json::from_slice(&captured(&service, &["cache", "status"]).stdout).unwrap();
+    let initial_exp = initial_cache["secrets"][0]["expires_at"].as_u64().unwrap();
+
+    // A 1w session warming on the same reference extends the cached deadline without re-querying.
+    assert!(
+        captured(
+            &service,
+            &[
+                "session",
+                "start",
+                "long",
+                "--profile",
+                &path,
+                "--for",
+                "1w",
+                "--warm"
+            ],
+        )
+        .status
+        .success()
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+    let extended_cache: Value =
+        serde_json::from_slice(&captured(&service, &["cache", "status"]).stdout).unwrap();
+    let week_exp = extended_cache["secrets"][0]["expires_at"].as_u64().unwrap();
+    assert!(
+        week_exp > initial_exp + 300_000,
+        "warm should extend deadline: {initial_exp} -> {week_exp}"
+    );
+
+    // Extending the short session for 1h must NOT shorten the 1w cached secret.
+    assert!(
+        captured(&service, &["session", "extend", "short", "--for", "1h"])
+            .status
+            .success()
+    );
+    assert!(
+        captured(&service, &["cache", "extend", "--for", "1h"])
+            .status
+            .success()
+    );
+    let after_short: Value =
+        serde_json::from_slice(&captured(&service, &["cache", "status"]).stdout).unwrap();
+    let after_exp = after_short["secrets"][0]["expires_at"].as_u64().unwrap();
+    assert!(
+        after_exp >= week_exp,
+        "extend shortened an existing deadline: {week_exp} -> {after_exp}"
+    );
+}
+
+#[test]
+fn bare_executables_rule_subsets_with_inherit_cache_and_profile_check_cmd() {
+    let service = Service::start();
+    // Seed a cached secret in daemon RAM via session 1.
+    let mut seeder = service.profile("true");
+    seeder["credentials"] = json!({"CACHED_ONE": "fake://cached", "KEEP_ENV": "fake://clash"});
+    let seed_path = write_profile(&service, "seed.json", &seeder);
+    assert!(
+        captured(
+            &service,
+            &[
+                "session",
+                "start",
+                "seed",
+                "--profile",
+                &seed_path,
+                "--for",
+                "1w",
+                "--warm"
+            ]
+        )
+        .status
+        .success()
+    );
+
+    // Session 2 has inherit_cache: true, an explicit env var KEEP_ENV, and a rule with credentials: [].
+    let no_secret_cmd = "test -z \"$CACHED_ONE\" && test \"$KEEP_ENV\" = explicit && printf clean";
+    let inherited_cmd = "test \"$CACHED_ONE\" = latchrun-fake-cached && test \"$KEEP_ENV\" = explicit && printf inh";
+    let profile = json!({
+        "project": service.project,
+        "purpose": "precedence and bare executables",
+        "ttl_seconds": 3600,
+        "cache_ttl_seconds": 3600,
+        "timeout_seconds": 10,
+        "provider": "fake",
+        "inherit_cache": true,
+        "environment": {"KEEP_ENV": "explicit"},
+        "credentials": {},
+        "commands": [
+            {"executable": "/bin/sh", "args": ["-c", no_secret_cmd], "credentials": []},
+            {"executable": "/bin/sh", "args": ["-c", inherited_cmd]}
+        ]
+    });
+    let path = write_profile(&service, "prec.json", &profile);
+
+    // `profile check FILE -- sh -c ...` resolves bare executable and reports rule + credentials.
+    let checked = captured(
+        &service,
+        &["profile", "check", &path, "--", "sh", "-c", no_secret_cmd],
+    );
+    assert!(checked.status.success(), "{checked:?}");
+    let checked_json: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(checked_json["command_check"]["allowed"], true);
+    assert_eq!(checked_json["command_check"]["matched_rule_index"], 0);
+    assert_eq!(checked_json["command_check"]["credential_mode"], "subset");
+
+    assert!(
+        captured(&service, &["session", "start", "prec", "--profile", &path])
+            .status
+            .success()
+    );
+    // Run using bare executable name `sh`!
+    let out_clean = captured(
+        &service,
+        &[
+            "run",
+            "prec",
+            "--operation",
+            "bare-1",
+            "--",
+            "sh",
+            "-c",
+            no_secret_cmd,
+        ],
+    );
+    assert!(out_clean.status.success(), "{out_clean:?}");
+    assert_eq!(out_clean.stdout, b"clean");
+
+    let out_inh = captured(
+        &service,
+        &[
+            "run",
+            "prec",
+            "--operation",
+            "bare-2",
+            "--",
+            "sh",
+            "-c",
+            inherited_cmd,
+        ],
+    );
+    assert!(out_inh.status.success(), "{out_inh:?}");
+    assert_eq!(out_inh.stdout, b"inh");
+}
+
+#[test]
+fn warm_on_start_without_cache_and_conflicting_up_flags_are_rejected() {
+    let service = Service::start();
+    let mut bad_warm = service.profile("true");
+    bad_warm["credentials"] = json!({"A": "fake://a"});
+    bad_warm["warm_on_start"] = json!(true);
+    let bad_warm_path = write_profile(&service, "bad-warm.json", &bad_warm);
+    let err = captured(&service, &["profile", "check", &bad_warm_path]);
+    assert!(!err.status.success());
+    assert!(String::from_utf8_lossy(&err.stderr).contains("warm_on_start"));
+
+    let ok_path = write_profile(&service, "ok.json", &service.profile("true"));
+    let conflict = captured(
+        &service,
+        &[
+            "session",
+            "up",
+            "conflict",
+            "--profile",
+            &ok_path,
+            "--project",
+            service.project.to_str().unwrap(),
+        ],
+    );
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("usage"));
+}
+
+#[test]
+fn service_start_preserves_legacy_daemon_with_active_session() {
+    use std::os::unix::net::UnixListener;
+
+    let root = PathBuf::from(format!(
+        "/tmp/lr-legacy-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.join("service.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let server = thread::spawn(move || {
+        // Expect Ping (legacy response without active_sessions), Status (1 active), and final Ping.
+        // Must NOT receive Shutdown!
+        let mut saw_shutdown = false;
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let resp = match req["type"].as_str() {
+                Some("ping") => json!({
+                    "type": "ok",
+                    "data": {"status": "running", "version": "0.4.5", "binary_replaced": true}
+                }),
+                Some("status") => json!({
+                    "type": "ok",
+                    "data": {"sessions": [{"id": "s1", "name": "work", "status": "active"}]}
+                }),
+                Some("shutdown") => {
+                    saw_shutdown = true;
+                    json!({"type": "ok", "data": {"status": "stopping"}})
+                }
+                _ => json!({"type": "error", "code": "invalid_request", "message": "unexpected"}),
+            };
+            writeln!(stream, "{resp}").unwrap();
+        }
+        saw_shutdown
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_latchrun"))
+        .env_clear()
+        .arg("--runtime-dir")
+        .arg(&root)
+        .args(["service", "start"])
+        .output()
+        .unwrap();
+    let saw_shutdown = server.join().unwrap();
+    let _ = fs::remove_dir_all(&root);
+    assert!(
+        !saw_shutdown,
+        "service start must not shut down a legacy daemon with active sessions"
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("service restart"),
+        "{output:?}"
+    );
 }

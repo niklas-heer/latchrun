@@ -5,7 +5,7 @@ title = "Share daemon secret cache across sessions up to 30 days"
 date = "2026-12-20"
 status = "accepted"
 tags = ["sessions", "cache", "productivity"]
-related_to = ["01M71A6RJ8ANBP9CY407AP4MAQ", "01M93EEQN6ARRJJC70CP8RSYYE"]
+related_to = ["01M71A6RJ8ANBP9CY407AP4MAQ", "01M93EEQN6ARRJJC70CP8RSYYE", "01M2XHZ6GDSMGWDK3D5DE9KC26"]
 +++
 
 ## Decision

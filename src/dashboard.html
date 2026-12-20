@@ -14,6 +14,7 @@
 .analytics{margin-bottom:38px}.section-heading{display:flex;align-items:center;justify-content:space-between;gap:18px;margin:0 0 18px}.section-heading h2{font-size:17px;letter-spacing:-.35px;font-weight:650;margin:0 0 6px}.section-heading p{font-size:11px;color:var(--muted);margin:0;line-height:1.6}.range-control{display:flex;align-items:center;gap:10px;flex-shrink:0}.range-control label{font-size:11px;color:var(--muted)}select{border:1px solid var(--line);border-radius:8px;background:var(--panel);color:inherit;padding:9px 30px 9px 12px;font-size:12px;cursor:pointer}select:focus-visible{outline:3px solid #39ac87;outline-offset:3px}.analytics-stats{margin-bottom:20px}.analytics-stats .stat-note{line-height:1.7}.analytics-stats .stat-number{font-size:29px;white-space:nowrap}.unit{font-size:9px;letter-spacing:.3px}.chart-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}.outcome-panel{grid-column:1/-1}.panel-head h3{font-size:13px;font-weight:650;margin:0}.panel-head p{font-size:10px;color:var(--muted);margin:5px 0 0;line-height:1.6}.chart-body{padding:17px 22px 12px}.chart-slot{min-height:176px}.chart-slot svg{width:100%;height:auto;display:block;overflow:visible}.outcome-panel .chart-slot svg{max-height:205px}.chart-slot .empty{padding:45px 15px}.legend{display:flex;gap:15px;flex-wrap:wrap;font-size:10px;color:var(--muted);margin-bottom:17px}.legend span{display:flex;align-items:center;gap:6px}.key{width:8px;height:8px;display:inline-block;border-radius:2px}.succeeded-key{background:#53a884}.failed-key{background:#d9906b}.unknown-key{background:#9d92c0}.denied-key{background:#8b99a4}.median-key{background:#53a884}.tail-key{background:#9d92c0}.miss-key{background:#b7b2a1}.chart-gridline{stroke:var(--line);stroke-width:1;stroke-dasharray:3 4}.chart-axis{fill:var(--muted);font-size:9px;font-family:inherit}.chart-bar{opacity:.92}.chart-bar:hover{opacity:1;stroke:var(--panel);stroke-width:1}.chart-succeeded,.chart-hit{fill:#53a884}.chart-failed{fill:#d9906b}.chart-unknown{fill:#9d92c0}.chart-denied{fill:#8b99a4}.chart-miss{fill:#b7b2a1}.chart-line{fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vector-effect:non-scaling-stroke}.chart-median{stroke:#53a884}.chart-tail{stroke:#9d92c0}.chart-point{stroke:var(--panel);stroke-width:1.5}.chart-median-point{fill:#53a884}.chart-tail-point{fill:#9d92c0}.agent-panel{margin-top:20px}.agent-body{padding:8px 22px;max-height:400px;overflow:auto}.agent-body td{padding-top:14px;padding-bottom:14px}.agent-source{display:inline-block;font-size:10px;color:var(--muted);border:1px solid var(--line);padding:3px 7px;border-radius:5px}.analytics-note{font-size:10px;color:var(--muted);line-height:1.7;border-top:1px solid var(--line);margin:0;padding:13px 22px}.analytics-data{font-size:11px;color:var(--muted);margin:17px 0 0}.analytics-data summary{cursor:pointer;width:fit-content;font-size:11px}.analytics-data p{line-height:1.8;max-width:850px}.analytics-data .table-wrap{background:var(--panel);border:1px solid var(--line);border-radius:8px;max-height:330px;padding:15px}.analytics-data table{min-width:650px}.analytics-data th{position:sticky;top:-15px;background:var(--panel);padding-top:10px}.live-heading{padding-top:27px;border-top:1px solid var(--line)}.live-indicator{font-size:10px;color:var(--muted)}
 @media(max-width:960px){.analytics-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.chart-body{padding-left:17px;padding-right:17px}}
 @media(max-width:580px){.section-heading{align-items:flex-start;flex-direction:column;gap:12px}.range-control{width:100%;justify-content:space-between}.range-control select{flex:1;max-width:180px}.chart-grid{grid-template-columns:1fr;gap:15px}.outcome-panel{grid-column:auto}.analytics-stats .stat-number{font-size:24px}.analytics-stats .stat-label{font-size:10px}.analytics-stats .unit{display:none}.legend{gap:10px;font-size:9px}.chart-slot{min-height:130px}.chart-body{padding:15px 16px 10px}.agent-body{padding:6px 17px}.agent-body table{min-width:520px}.analytics-note{padding:12px 17px}.analytics{margin-bottom:26px}}
+.cache-panel{margin-top:24px}.cache-body{padding:18px 22px}.cache-body .empty{padding:30px 20px}@media(max-width:580px){.cache-panel .panel-head{flex-wrap:wrap}.cache-body{padding:17px}}
 </style>
 </head>
 <body>
@@ -47,7 +48,7 @@
 </section>
 <div class="workspace">
 <aside><section class="panel"><div class="panel-head"><h2>Sessions <span id="session-count" class="count">0</span></h2><span class="subtle">All lifetimes</span></div><div id="sessions" class="session-list"><div class="empty">Loading sessions…</div></div></section><div class="security-note"><span aria-hidden="true">◈</span><div><b>Credentials stay behind the scenes.</b><br>This view contains metadata and explicitly exposed non-secret environment values. Credential values and command output are never available.</div></div></aside>
-<div><section class="panel" id="detail"><div class="empty"><span class="empty-symbol" aria-hidden="true">⌘</span><strong>Select a session</strong>Inspect its commands, environment and access history.</div></section><section class="panel activity"><div class="panel-head"><h2>Recent activity</h2><span class="subtle">Latest 100 events</span></div><div id="activity" class="timeline"><div class="empty">Waiting for activity…</div></div></section></div>
+<div><section class="panel" id="detail"><div class="empty"><span class="empty-symbol" aria-hidden="true">⌘</span><strong>Select a session</strong>Inspect its commands, environment and access history.</div></section><section class="panel cache-panel" aria-labelledby="cache-title"><div class="panel-head"><div><h2 id="cache-title">Shared secrets cache <span id="cache-count" class="count">0</span></h2><p class="subtle">Daemon-wide, shared by every session · values never shown</p></div><div class="detail-actions"><button type="button" id="cache-extend">Extend +7d</button><button type="button" id="cache-clear" class="danger">Clear cache</button></div></div><div id="cache" class="cache-body"><div class="empty">Loading cache…</div></div></section><section class="panel activity"><div class="panel-head"><h2>Recent activity</h2><span class="subtle">Latest 100 events</span></div><div id="activity" class="timeline"><div class="empty">Waiting for activity…</div></div></section></div>
 </div>
 <footer><span>Latchrun <span id="version"></span> · Local service · Loopback only</span><span>Metadata only. No automatic command replay.</span></footer>
 </main>
@@ -58,7 +59,8 @@ const fragment = new URLSearchParams(location.hash.slice(1));
 let token = fragment.get('token');
 try { if (token) sessionStorage.setItem('latchrun-token', token); else token = sessionStorage.getItem('latchrun-token'); } catch (_) { /* In-memory authentication still works when browser storage is disabled. */ }
 history.replaceState(null, '', location.pathname);
-let sessions = [], events = [], selected = null, currentTab = 'commands', busy = false, inspection = null;
+let sessions = [], events = [], selected = null, currentTab = 'commands', busy = false, inspection = null, cache = null;
+const WEEK = 604800;
 let analyticsRequest = 0, analyticsLoaded = false;
 const el = (tag, text, className) => { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (className) node.className = className; return node; };
 const number = value => new Intl.NumberFormat().format(value || 0);
@@ -167,7 +169,7 @@ function restoreFocus(id) { if (id) document.getElementById(id)?.focus({preventS
 function renderSessions() {
   const focusedId = document.activeElement?.id;
   $('sessions').replaceChildren(); $('session-count').textContent = sessions.length;
-  if (!sessions.length) { const node = empty('No sessions yet', 'Start a scoped session from your terminal.'); node.append(el('code', 'latchrun session start demo --profile examples/fake.json')); $('sessions').append(node); return; }
+  if (!sessions.length) { const node = empty('No sessions yet', 'Start a scoped session from your terminal.'); node.append(el('code', 'latchrun session up demo --for 1w')); $('sessions').append(node); return; }
   sessions.forEach(session => {
     const button = el('button', undefined, 'session' + (session.id === selected ? ' selected' : '')); button.type = 'button'; button.id = `session-${session.id}`; button.setAttribute('aria-pressed', session.id === selected ? 'true' : 'false');
     const top = el('div', undefined, 'session-top'); top.append(el('span', session.name, 'session-name'), badge(session.status));
@@ -178,10 +180,34 @@ function renderSessions() {
 }
 async function mutate(action) {
   const session = sessions.find(item => item.id === selected); if (!session || busy) return;
-  const message = action === 'stop' ? `Stop session “${session.name}”? New access will be denied and running commands will be terminated. Already delivered credentials cannot be recalled.` : `Refresh credentials for “${session.name}”? The next command will reacquire credentials. Running commands keep their delivered values.`;
+  const messages = {
+    stop: `Stop session “${session.name}”? New access will be denied and running commands will be terminated. Already delivered credentials cannot be recalled.`,
+    refresh: `Refresh credentials for “${session.name}”? This clears the session's declared credential references from the shared daemon cache, so other sessions that use the same references will fetch them again too. Entries it only inherited stay cached. Running commands keep their delivered values.`,
+    extend: `Extend session “${session.name}” by 7 days from now? Its cached credentials stay valid for the same period without re-prompting.`,
+  };
+  if (!confirm(messages[action])) return;
+  busy = true; renderDetail(); renderCache();
+  try { await api(`/api/session/${action}`, action === 'extend' ? {session:selected, ttl_seconds:WEEK} : {session:selected}); error(''); } catch (failure) { error(failure.message); }
+  finally { busy = false; await refresh(); }
+}
+function remaining(seconds) { const total = Math.max(0, Math.floor(Number(seconds) || 0)), days = Math.floor(total / 86400), hours = Math.floor(total % 86400 / 3600), minutes = Math.floor(total % 3600 / 60); return days ? `${days}d ${hours}h` : hours ? `${hours}h ${minutes}m` : minutes ? `${minutes}m` : `${total}s`; }
+const expiry = value => value ? new Date(value * 1000).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '—';
+function renderCache() {
+  const target = $('cache'), secrets = [...(cache?.secrets || [])].sort((a,b) => String(a.env_name).localeCompare(String(b.env_name)));
+  $('cache-count').textContent = number(cache?.count ?? secrets.length);
+  $('cache-extend').disabled = busy || !secrets.length; $('cache-clear').disabled = busy || !secrets.length;
+  target.replaceChildren();
+  if (!cache) { target.append(empty('Cache status unavailable', 'The local service did not report its shared cache.')); return; }
+  if (!secrets.length) { const node = empty('Nothing cached', 'Sessions with a cache lifetime keep resolved secrets here, so other sessions can reuse them without prompting.'); node.append(el('code', 'latchrun session up demo --for 1w')); target.append(node); }
+  else target.append(table(['Variable','Provider','Reference','Remaining / expires'], secrets.map(secret => { const left = el('div', remaining(secret.remaining_seconds)); left.append(el('span', expiry(secret.expires_at), 'env-extra')); return [el('span', secret.env_name, 'env-name mono'), human(secret.provider), el('span', secret.reference, 'mono'), left]; })));
+  target.append(el('div', 'Names, providers, references and expiry only; values never leave the daemon. Extend restarts every entry\'s lifetime from now without contacting a provider. Clear evicts every entry, so each session fetches again on its next command.', 'table-note'));
+}
+async function cacheAction(action) {
+  if (busy) return;
+  const count = number(cache?.count), message = action === 'extend' ? `Extend all ${count} shared cached secrets by 7 days from now? No provider is contacted.` : `Clear all ${count} shared cached secrets? Every session that uses them, including other sessions, will fetch them again on its next command. Running commands keep their delivered values.`;
   if (!confirm(message)) return;
-  busy = true; renderDetail();
-  try { await api(`/api/session/${action}`, {session:selected}); error(''); } catch (failure) { error(failure.message); }
+  busy = true; renderCache(); renderDetail();
+  try { await api(`/api/cache/${action}`, action === 'extend' ? {ttl_seconds:WEEK} : {}); error(''); } catch (failure) { error(failure.message); }
   finally { busy = false; await refresh(); }
 }
 function renderDetail() {
@@ -189,7 +215,7 @@ function renderDetail() {
   const target = $('detail'), session = sessions.find(item => item.id === selected); target.replaceChildren();
   if (!session) { target.append(empty('Select a session', 'Inspect its commands, environment and access history.')); return; }
   const top = el('div', undefined, 'detail-top'), title = el('div', undefined, 'detail-title'), name = el('div'); name.append(el('h2', session.name), el('div', session.id, 'subtle mono'));
-  const actions = el('div', undefined, 'detail-actions'); [['refresh','Refresh access'],['stop','Stop session']].forEach(([action,label]) => { const button = el('button', label, action === 'stop' ? 'danger' : ''); button.type = 'button'; button.id = `session-action-${action}`; button.disabled = session.status !== 'active' || busy; button.addEventListener('click', () => mutate(action)); actions.append(button); }); title.append(name, actions);
+  const actions = el('div', undefined, 'detail-actions'); [['extend','Extend +7d'],['refresh','Refresh access'],['stop','Stop session']].forEach(([action,label]) => { const button = el('button', label, action === 'stop' ? 'danger' : ''); button.type = 'button'; button.id = `session-action-${action}`; button.disabled = session.status !== 'active' || busy; button.addEventListener('click', () => mutate(action)); actions.append(button); }); title.append(name, actions);
   const meta = el('div', undefined, 'detail-meta'); [['Status',badge(session.status)],['Created',when(session.created_at)],['Expires',when(session.expires_at)]].forEach(([label,value]) => {const entry = el('div', label); const strong = el('strong'); if (value instanceof Node) strong.append(value); else strong.textContent = value; entry.append(strong); meta.append(entry);}); top.append(title,meta);
   const tabs = el('div', undefined, 'tabs'); tabs.setAttribute('role','tablist'); tabs.setAttribute('aria-label','Session inspection'); ['commands','environment','access'].forEach(tab => { const button = el('button', tab[0].toUpperCase() + tab.slice(1), 'tab'); button.type = 'button'; button.id = `tab-${tab}`; button.tabIndex = currentTab === tab ? 0 : -1; button.setAttribute('role','tab'); button.setAttribute('aria-selected', currentTab === tab ? 'true' : 'false'); button.setAttribute('aria-controls','tab-panel'); button.addEventListener('click', () => {currentTab = tab; renderDetail(); $(`tab-${tab}`).focus();}); button.addEventListener('keydown', event => {if (!['ArrowRight','ArrowLeft','Home','End'].includes(event.key)) return; event.preventDefault(); const choices = ['commands','environment','access']; currentTab = choices[event.key === 'Home' ? 0 : event.key === 'End' ? 2 : (choices.indexOf(currentTab) + (event.key === 'ArrowRight' ? 1 : 2)) % 3]; renderDetail(); $(`tab-${currentTab}`).focus(); }); tabs.append(button); });
   const content = el('div', undefined, 'tab-content'); content.id = 'tab-panel'; content.setAttribute('role','tabpanel'); content.setAttribute('aria-labelledby', `tab-${currentTab}`);
@@ -216,7 +242,7 @@ function renderEnvironment(content) {
     const value = el('div', variable.expires_at ? when(variable.expires_at) : '—'); value.append(el('span', Object.hasOwn(variable,'value') && variable.value !== null ? String(variable.value) : 'Value hidden', 'env-extra mono'));
     return [name,presence,value];
   })));
-  content.append(el('div', `Credential cache: ${human(inspection.credential_cache)}. Refresh access invalidates cached credentials; the next command reacquires authorization as needed.`, 'table-note'));
+  content.append(el('div', `Credential cache: ${human(inspection.credential_cache)}. Refresh access clears this session's declared references from the shared daemon cache, which also affects other sessions that share them; entries it only inherited stay cached. The next command reacquires authorization as needed.`, 'table-note'));
 }
 function renderEvents(target, items) {
   if (!items.length) {target.append(empty('Nothing to report yet', 'Session and access activity will appear here.')); return;}
@@ -227,16 +253,18 @@ async function refresh() {
   const focusedReload = document.activeElement === $('reload');
   $('reload').disabled = true;
   try {
-    const [status, history] = await Promise.all([api('/api/status'),api('/api/events')]);
-    sessions = status.sessions || []; events = history.events || []; const stats = status.service.statistics || {};
+    const [status, history, cached] = await Promise.all([api('/api/status'),api('/api/events'),api('/api/cache').catch(() => null)]);
+    sessions = status.sessions || []; events = history.events || []; cache = cached; const stats = status.service.statistics || {};
     if (!sessions.some(session => session.id === selected)) selected = sessions.find(session => session.status === 'active')?.id || sessions[0]?.id || null;
     $('stat-sessions').textContent = number(sessions.filter(session => session.status === 'active').length); $('stat-running').textContent = number(stats.running); $('stat-accepted').textContent = `${number(stats.accepted)} operation IDs reserved`; $('stat-succeeded').textContent = number(stats.succeeded); $('stat-attention').textContent = number((stats.failed || 0) + (stats.unknown || 0) + (stats.denied || 0)); $('stat-denied').textContent = `${number(stats.failed)} failed · ${number(stats.unknown)} unknown · ${number(stats.denied)} denied`;
     $('connection').replaceChildren(el('i',undefined,'dot'),document.createTextNode('Service connected')); $('version').textContent = status.service.version || ''; $('updated').textContent = `Updated ${new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}`;
-    error(''); renderSessions(); renderDetail(); $('activity').replaceChildren(); renderEvents($('activity'),events.slice(-100).reverse()); await Promise.all([loadInspection(),loadAnalytics()]);
+    error(''); renderSessions(); renderDetail(); renderCache(); $('activity').replaceChildren(); renderEvents($('activity'),events.slice(-100).reverse()); await Promise.all([loadInspection(),loadAnalytics()]);
   } catch (failure) { $('connection').textContent = 'Disconnected'; error(failure.message || 'Could not connect. Check that the local service and dashboard are running.'); }
   finally {$('reload').disabled = false; if (focusedReload && document.activeElement === document.body) restoreFocus('reload');}
 }
 $('reload').addEventListener('click',refresh);
+$('cache-extend').addEventListener('click',() => cacheAction('extend'));
+$('cache-clear').addEventListener('click',() => cacheAction('clear'));
 $('analytics-days').addEventListener('change',() => { $('analytics-window').textContent = 'Loading the selected time range…'; loadAnalytics(); });
 refresh();
 setInterval(() => {if (!document.hidden && !$('reload').disabled && !busy) refresh();},5000);
