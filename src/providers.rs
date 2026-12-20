@@ -10,10 +10,19 @@ use std::{
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
+    time::Duration,
 };
 
 pub const SECRET_LIMIT: usize = 65_536;
+pub const INHERITED_SECRET_LIMIT: usize = 262_144;
 pub type Credentials = BTreeMap<String, Vec<u8>>;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct ResolvedEntry {
+    pub env_name: String,
+    pub reference: String,
+    pub value: Vec<u8>,
+}
 
 pub fn failure() -> Failure {
     Failure::new(
@@ -22,36 +31,44 @@ pub fn failure() -> Failure {
     )
 }
 
-pub fn validate(profile: &Profile, credentials: &Credentials) -> Result<(), Failure> {
+pub fn timeout_failure() -> Failure {
+    Failure::new(
+        "provider_timeout",
+        "Credential provider timed out waiting for authorization. Unlock or approve the prompt and try again.",
+    )
+}
+
+pub fn validate_values(credentials: &Credentials, limit: usize) -> Result<(), Failure> {
     let total = credentials
         .values()
         .fold(0_usize, |total, value| total.saturating_add(value.len()));
-    if credentials.keys().ne(profile.credentials.keys())
-        || total > SECRET_LIMIT
+    if total > limit
         || credentials
             .values()
-            .any(|value| value.is_empty() || value.contains(&0))
+            .any(|value| value.is_empty() || value.len() > SECRET_LIMIT || value.contains(&0))
     {
         return Err(failure());
     }
     Ok(())
 }
 
-pub fn resolve(
+pub fn resolve_partial(
     profile: &Profile,
     supervisor: &Supervisor,
     cached: Option<Credentials>,
-) -> Result<Credentials, Failure> {
-    if let Some(credentials) = cached {
-        if profile.cache_ttl_seconds == 0 {
-            return Err(failure());
-        }
-        validate(profile, &credentials)?;
-        return Ok(credentials);
-    }
-    let mut credentials = Credentials::new();
-    let mut total = 0_usize;
-    for (name, reference) in &profile.credentials {
+    missing: &BTreeMap<String, String>,
+) -> Result<(Credentials, Vec<ResolvedEntry>), Failure> {
+    let mut credentials = cached.unwrap_or_default();
+    let limit = if profile.inherit_cache {
+        INHERITED_SECRET_LIMIT
+    } else {
+        SECRET_LIMIT
+    };
+    validate_values(&credentials, limit)?;
+    let mut newly_resolved = Vec::new();
+    let mut resolved_total = 0_usize;
+    let timeout = Duration::from_secs(profile.provider_timeout_secs());
+    for (name, reference) in missing {
         if supervisor.cancelled() {
             return Err(Failure::new(
                 "cancelled",
@@ -67,6 +84,7 @@ pub fn resolve(
                 profile.op_path.as_deref().ok_or_else(failure)?,
                 &["read", "--no-newline", reference],
                 supervisor,
+                timeout,
             )?,
             Provider::File => read_file(reference)?,
             Provider::PasswordStore => {
@@ -75,6 +93,7 @@ pub fn resolve(
                     profile.provider_path.as_deref().ok_or_else(failure)?,
                     &["show", entry],
                     supervisor,
+                    timeout,
                 )?;
                 value
                     .split(|byte| *byte == b'\n')
@@ -83,13 +102,19 @@ pub fn resolve(
                     .to_vec()
             }
         };
-        total = total.saturating_add(value.len());
-        if value.is_empty() || value.contains(&0) || total > SECRET_LIMIT {
+        resolved_total = resolved_total.saturating_add(value.len());
+        if value.is_empty() || value.contains(&0) || resolved_total > SECRET_LIMIT {
             return Err(failure());
         }
+        newly_resolved.push(ResolvedEntry {
+            env_name: name.clone(),
+            reference: reference.clone(),
+            value: value.clone(),
+        });
         credentials.insert(name.clone(), value);
     }
-    Ok(credentials)
+    validate_values(&credentials, limit)?;
+    Ok((credentials, newly_resolved))
 }
 
 fn pass_entry(reference: &str) -> Result<&str, Failure> {

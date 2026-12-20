@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     env,
     fs::File,
     io::{self, BufReader, Read, Write},
@@ -14,8 +15,9 @@ use std::{
 };
 
 use crate::protocol::{
-    CommandScope, Failure, InputMode, MAX_FRAME, Origin, Profile, Request, Response, SessionGrant,
-    prepare_runtime, random_id, read_frame, validate_id, write_frame,
+    CommandScope, Failure, InputMode, MAX_FRAME, MAX_LIFETIME_SECONDS, Origin, Profile, Provider,
+    Request, Response, SessionGrant, prepare_runtime, random_id, read_frame, validate_id,
+    write_frame,
 };
 use signal_hook::{
     consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH},
@@ -58,9 +60,10 @@ pub fn main_cli() -> Result<i32, Failure> {
     if !data.is_absolute() {
         return Err(usage());
     }
+    let default_runtime = runtime.is_none();
     let runtime = runtime
         .unwrap_or_else(|| PathBuf::from(format!("/tmp/latchrun-{}", nix::unistd::getuid())));
-    dispatch_cli(&runtime, &data, &args)
+    dispatch_cli(&runtime, &data, default_runtime, &args)
 }
 
 fn default_data_dir() -> Result<PathBuf, Failure> {
@@ -87,8 +90,19 @@ fn print_about(args: &[String]) -> i32 {
     0
 }
 
-fn dispatch_cli(runtime: &Path, data: &Path, args: &[String]) -> Result<i32, Failure> {
+fn dispatch_cli(
+    runtime: &Path,
+    data: &Path,
+    default_runtime: bool,
+    args: &[String],
+) -> Result<i32, Failure> {
     if let Some(result) = statistics_cli(runtime, data, args) {
+        return result;
+    }
+    if let Some(result) = cache_and_profile_cli(runtime, args) {
+        return result;
+    }
+    if let Some(result) = session_cli(runtime, data, default_runtime, args) {
         return result;
     }
     match args
@@ -103,14 +117,15 @@ fn dispatch_cli(runtime: &Path, data: &Path, args: &[String]) -> Result<i32, Fai
             Ok(0)
         }
         ["service", "start"] => {
-            start_service(runtime, data)?;
+            start_service(runtime, data, default_runtime, false)?;
+            Ok(0)
+        }
+        ["service", "start", "--restart"] | ["service", "restart"] => {
+            start_service(runtime, data, default_runtime, true)?;
             Ok(0)
         }
         ["service", "status"] => show(runtime, &Request::Ping {}),
         ["service", "stop"] => show(runtime, &Request::Shutdown {}),
-        ["session", "start", name, "--profile", path, options @ ..] => {
-            open_session(runtime, name, path, options, false)
-        }
         ["dashboard", "serve"] => {
             crate::dashboard::serve(runtime, 0)?;
             Ok(0)
@@ -122,39 +137,6 @@ fn dispatch_cli(runtime: &Path, data: &Path, args: &[String]) -> Result<i32, Fai
         ["agent", "serve"] => {
             crate::agent::serve(runtime)?;
             Ok(0)
-        }
-        ["session", "refresh", session] => show(
-            runtime,
-            &Request::Refresh {
-                session: (*session).into(),
-            },
-        ),
-        [
-            "session",
-            "resume",
-            session,
-            "--profile",
-            path,
-            options @ ..,
-        ] => open_session(runtime, session, path, options, true),
-        ["session", "status"] => show(runtime, &Request::Status { session: None }),
-        ["session", "status" | "reconnect", session] => {
-            validate_id(session)?;
-            show(
-                runtime,
-                &Request::Status {
-                    session: Some((*session).into()),
-                },
-            )
-        }
-        ["session", "stop", session] => {
-            validate_id(session)?;
-            show(
-                runtime,
-                &Request::Stop {
-                    session: (*session).into(),
-                },
-            )
         }
         ["events"] => show(runtime, &Request::Events { session: None }),
         ["events", session] => {
@@ -178,6 +160,92 @@ fn dispatch_cli(runtime: &Path, data: &Path, args: &[String]) -> Result<i32, Fai
         ["run", session, rest @ ..] => run(runtime, session, rest),
         _ => Err(usage()),
     }
+}
+
+fn session_cli(
+    runtime: &Path,
+    data: &Path,
+    default_runtime: bool,
+    args: &[String],
+) -> Option<Result<i32, Failure>> {
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    Some(match args.as_slice() {
+        ["session", "start", name, "--profile", path, options @ ..] => {
+            open_session(runtime, name, path, options, SessionAction::Start)
+        }
+        [
+            "session",
+            "resume",
+            session,
+            "--profile",
+            path,
+            options @ ..,
+        ] => open_session(runtime, session, path, options, SessionAction::Resume),
+        [
+            "session",
+            "reload",
+            session,
+            "--profile",
+            path,
+            options @ ..,
+        ] => open_session(runtime, session, path, options, SessionAction::Reload),
+        ["session", "up", name, options @ ..] => {
+            session_up(runtime, data, default_runtime, name, options)
+        }
+        ["session", "extend", session, "--for", duration] => validate_id(session)
+            .and_then(|()| parse_duration(duration))
+            .and_then(|ttl_seconds| {
+                show(
+                    runtime,
+                    &Request::Extend {
+                        session: (*session).into(),
+                        ttl_seconds,
+                    },
+                )
+            }),
+        ["session", "refresh", session] => show(
+            runtime,
+            &Request::Refresh {
+                session: (*session).into(),
+            },
+        ),
+        ["session", "status" | "list"] => show(runtime, &Request::Status { session: None }),
+        ["session", "status" | "reconnect", session] => validate_id(session).and_then(|()| {
+            show(
+                runtime,
+                &Request::Status {
+                    session: Some((*session).into()),
+                },
+            )
+        }),
+        ["session", "stop", session] => validate_id(session).and_then(|()| {
+            show(
+                runtime,
+                &Request::Stop {
+                    session: (*session).into(),
+                },
+            )
+        }),
+        _ => return None,
+    })
+}
+
+fn cache_and_profile_cli(runtime: &Path, args: &[String]) -> Option<Result<i32, Failure>> {
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    Some(match args.as_slice() {
+        ["profile", "check", path] => check_profile(Path::new(path)),
+        ["cache", "status" | "list"] => show(runtime, &Request::CacheStatus {}),
+        ["cache", "extend", "--for", duration] => parse_duration(duration)
+            .and_then(|ttl_seconds| show(runtime, &Request::CacheExtend { ttl_seconds })),
+        ["cache", "clear"] => show(runtime, &Request::CacheClear { target: None }),
+        ["cache", "clear", target] => show(
+            runtime,
+            &Request::CacheClear {
+                target: Some((*target).into()),
+            },
+        ),
+        _ => return None,
+    })
 }
 
 fn statistics_cli(runtime: &Path, data: &Path, args: &[String]) -> Option<Result<i32, Failure>> {
@@ -237,28 +305,96 @@ fn statistics_cli(runtime: &Path, data: &Path, args: &[String]) -> Option<Result
     })
 }
 
+#[derive(Clone, Copy)]
+enum SessionAction {
+    Start,
+    Resume,
+    Reload,
+}
+
 #[derive(Default)]
 struct SessionOptions {
+    profile_path: Option<PathBuf>,
+    project: Option<PathBuf>,
+    for_seconds: Option<u64>,
     unattended_seconds: Option<u64>,
-    command_scope: CommandScope,
+    command_scope: Option<CommandScope>,
+    warm: bool,
+    inherit_cache: Option<bool>,
+    secrets: BTreeMap<String, String>,
+    op_path: Option<PathBuf>,
+    provider_path: Option<PathBuf>,
 }
 
 impl SessionOptions {
-    fn parse(mut arguments: &[&str]) -> Result<Self, Failure> {
+    fn parse(mut arguments: &[&str], allow_up_flags: bool) -> Result<Self, Failure> {
         let mut options = Self::default();
         loop {
             arguments = match arguments {
                 [] => return Ok(options),
-                ["--unattended", duration, rest @ ..] if options.unattended_seconds.is_none() => {
+                ["--profile", path, rest @ ..]
+                    if allow_up_flags && options.profile_path.is_none() =>
+                {
+                    options.profile_path = Some(PathBuf::from(path));
+                    rest
+                }
+                ["--project", dir, rest @ ..] if allow_up_flags && options.project.is_none() => {
+                    options.project = Some(PathBuf::from(dir));
+                    rest
+                }
+                ["--for", duration, rest @ ..]
+                    if options.for_seconds.is_none() && options.unattended_seconds.is_none() =>
+                {
+                    options.for_seconds = Some(parse_duration(duration)?);
+                    rest
+                }
+                ["--unattended", duration, rest @ ..]
+                    if options.unattended_seconds.is_none() && options.for_seconds.is_none() =>
+                {
                     options.unattended_seconds = Some(parse_duration(duration)?);
                     rest
                 }
-                ["--allow", scope, rest @ ..] if options.command_scope == CommandScope::Exact => {
-                    options.command_scope = match *scope {
+                ["--allow", scope, rest @ ..] if options.command_scope.is_none() => {
+                    options.command_scope = Some(match *scope {
+                        "exact" => CommandScope::Exact,
                         "any-args" => CommandScope::AnyArgs,
                         "any-command" => CommandScope::AnyCommand,
                         _ => return Err(usage()),
-                    };
+                    });
+                    rest
+                }
+                ["--warm", rest @ ..] if !options.warm => {
+                    options.warm = true;
+                    rest
+                }
+                ["--inherit-cache", rest @ ..] if options.inherit_cache.is_none() => {
+                    options.inherit_cache = Some(true);
+                    rest
+                }
+                ["--no-inherit-cache", rest @ ..]
+                    if allow_up_flags && options.inherit_cache.is_none() =>
+                {
+                    options.inherit_cache = Some(false);
+                    rest
+                }
+                ["--secret", spec, rest @ ..] if allow_up_flags => {
+                    let (name, reference) = spec.split_once('=').ok_or_else(usage)?;
+                    if name.is_empty() || reference.is_empty() {
+                        return Err(usage());
+                    }
+                    options
+                        .secrets
+                        .insert(name.to_owned(), reference.to_owned());
+                    rest
+                }
+                ["--op-path", path, rest @ ..] if allow_up_flags && options.op_path.is_none() => {
+                    options.op_path = Some(PathBuf::from(path));
+                    rest
+                }
+                ["--provider-path", path, rest @ ..]
+                    if allow_up_flags && options.provider_path.is_none() =>
+                {
+                    options.provider_path = Some(PathBuf::from(path));
                     rest
                 }
                 _ => return Err(usage()),
@@ -267,34 +403,181 @@ impl SessionOptions {
     }
 }
 
-/// Accepts one whole number with a unit, such as `90m` or `9h`, up to the 24-hour session limit.
+/// Accepts one whole number with a unit: `s`, `m`, `h`, `d`, or `w`, up to 30 days.
 fn parse_duration(value: &str) -> Result<u64, Failure> {
     let (digits, unit_seconds) = value
         .strip_suffix('s')
         .map(|digits| (digits, 1))
         .or_else(|| value.strip_suffix('m').map(|digits| (digits, 60)))
         .or_else(|| value.strip_suffix('h').map(|digits| (digits, 3600)))
+        .or_else(|| value.strip_suffix('d').map(|digits| (digits, 86_400)))
+        .or_else(|| value.strip_suffix('w').map(|digits| (digits, 7 * 86_400)))
         .ok_or_else(usage)?;
     digits
         .parse::<u64>()
         .ok()
         .and_then(|count| count.checked_mul(unit_seconds))
-        .filter(|seconds| (1..=86400).contains(seconds))
+        .filter(|seconds| (1..=MAX_LIFETIME_SECONDS).contains(seconds))
         .ok_or_else(usage)
+}
+
+fn find_executable(name: &str) -> Option<PathBuf> {
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for dir in [
+        "/usr/bin",
+        "/bin",
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/run/current-system/sw/bin",
+    ] {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn infer_provider(secrets: &BTreeMap<String, String>) -> Result<Provider, Failure> {
+    let mut detected: Option<Provider> = None;
+    for reference in secrets.values() {
+        let provider = if reference.starts_with("op://") {
+            Provider::OnePassword
+        } else if reference.starts_with("pass://") {
+            Provider::PasswordStore
+        } else if reference.starts_with("file://") {
+            Provider::File
+        } else if reference.starts_with("fake://") {
+            Provider::Fake
+        } else {
+            return Err(Failure::new(
+                "invalid_profile",
+                "Secret references must start with op://, pass://, file://, or fake://.",
+            ));
+        };
+        if let Some(existing) = detected
+            && existing != provider
+        {
+            return Err(Failure::new(
+                "invalid_profile",
+                "All --secret references in one session must use the same provider.",
+            ));
+        }
+        detected = Some(provider);
+    }
+    Ok(detected.unwrap_or(Provider::Fake))
+}
+
+fn apply_session_options(profile: &mut Profile, options: &SessionOptions) -> Result<(), Failure> {
+    if let Some(seconds) = options.unattended_seconds {
+        profile.ttl_seconds = seconds;
+        profile.cache_ttl_seconds = seconds;
+        profile.grant.unattended = true;
+    } else if let Some(seconds) = options.for_seconds {
+        profile.ttl_seconds = seconds;
+        profile.cache_ttl_seconds = seconds;
+    }
+    if let Some(scope) = options.command_scope {
+        profile.command_scope = scope;
+        profile.grant.command_scope = scope;
+    } else {
+        profile.grant.command_scope = profile.effective_command_scope();
+    }
+    if let Some(inherit) = options.inherit_cache {
+        profile.inherit_cache = inherit;
+    }
+    if options.warm {
+        profile.warm_on_start = true;
+    }
+    for (name, reference) in &options.secrets {
+        profile.credentials.insert(name.clone(), reference.clone());
+    }
+    if let Some(path) = &options.op_path {
+        profile.op_path = Some(path.clone());
+    }
+    if let Some(path) = &options.provider_path {
+        profile.provider_path = Some(path.clone());
+    }
+    profile.validate()?;
+    Ok(())
 }
 
 fn load_session_profile(path: &Path, options: &SessionOptions) -> Result<Profile, Failure> {
     let mut profile = load_profile(path)?;
-    profile.grant = SessionGrant {
-        unattended: options.unattended_seconds.is_some(),
-        command_scope: options.command_scope,
-    };
-    if let Some(seconds) = options.unattended_seconds {
-        profile.ttl_seconds = seconds;
-        profile.cache_ttl_seconds = seconds;
-    }
-    profile.validate()?;
+    apply_session_options(&mut profile, options)?;
     Ok(profile)
+}
+
+fn build_adhoc_profile(options: &SessionOptions) -> Result<Profile, Failure> {
+    let project = match &options.project {
+        Some(dir) => dir.clone(),
+        None => env::current_dir()?,
+    };
+    let provider = infer_provider(&options.secrets)?;
+    let ttl = options
+        .unattended_seconds
+        .or(options.for_seconds)
+        .unwrap_or(7 * 86_400);
+    let op_path = if provider == Provider::OnePassword && !options.secrets.is_empty() {
+        options.op_path.clone().or_else(|| find_executable("op"))
+    } else {
+        options.op_path.clone()
+    };
+    let provider_path = if provider == Provider::PasswordStore {
+        options
+            .provider_path
+            .clone()
+            .or_else(|| find_executable("pass"))
+    } else {
+        options.provider_path.clone()
+    };
+    let mut profile = Profile {
+        project,
+        purpose: "Shared secrets session".into(),
+        ttl_seconds: ttl,
+        cache_ttl_seconds: ttl,
+        timeout_seconds: 300,
+        provider,
+        credentials: options.secrets.clone(),
+        op_path,
+        provider_path,
+        command_scope: options.command_scope.unwrap_or(CommandScope::AnyCommand),
+        inherit_cache: options.inherit_cache.unwrap_or(true),
+        warm_on_start: options.warm || options.unattended_seconds.is_some(),
+        ..Profile::default()
+    };
+    apply_session_options(&mut profile, options)?;
+    Ok(profile)
+}
+
+fn check_profile(path: &Path) -> Result<i32, Failure> {
+    let profile = load_profile(path)?;
+    let summary = serde_json::json!({
+        "valid": true,
+        "project": profile.project,
+        "ttl_seconds": profile.ttl_seconds,
+        "cache_ttl_seconds": profile.cache_ttl_seconds,
+        "timeout_seconds": profile.timeout_seconds,
+        "provider_timeout_seconds": profile.provider_timeout_secs(),
+        "provider": profile.provider,
+        "command_scope": profile.effective_command_scope(),
+        "inherit_cache": profile.inherit_cache,
+        "warm_on_start": profile.warm_on_start,
+        "credentials_count": profile.credentials.len(),
+        "commands_count": profile.commands.len(),
+        "extra_path": profile.extra_path,
+    });
+    serde_json::to_writer(io::stdout().lock(), &summary)
+        .map_err(|_| Failure::new("io", "Could not write metadata."))?;
+    println!();
+    Ok(0)
 }
 
 fn open_session(
@@ -302,34 +585,115 @@ fn open_session(
     name: &str,
     path: &str,
     options: &[&str],
-    resume: bool,
+    action: SessionAction,
 ) -> Result<i32, Failure> {
     validate_id(name)?;
-    let options = SessionOptions::parse(options)?;
+    let options = SessionOptions::parse(options, false)?;
     let profile = load_session_profile(Path::new(path), &options)?;
-    let query = if resume {
-        Request::Resume {
-            session: name.into(),
-            profile,
-        }
-    } else {
-        Request::Start {
+    let should_warm = options.unattended_seconds.is_some() || options.warm || profile.warm_on_start;
+    let fail_closed = options.unattended_seconds.is_some();
+    let query = match action {
+        SessionAction::Start => Request::Start {
             name: name.into(),
             profile,
-        }
+        },
+        SessionAction::Resume => Request::Resume {
+            session: name.into(),
+            profile,
+        },
+        SessionAction::Reload => Request::Reload {
+            session: name.into(),
+            profile,
+        },
     };
-    establish_session(runtime, name, &query, &options)
+    establish_session(runtime, name, &query, should_warm, fail_closed)
 }
 
-/// An unattended session resolves its credentials now, so any password-manager
-/// prompt appears while the operator is present, and fails closed if that fails.
+fn session_up(
+    runtime: &Path,
+    data: &Path,
+    default_runtime: bool,
+    name: &str,
+    raw_options: &[&str],
+) -> Result<i32, Failure> {
+    validate_id(name)?;
+    let options = SessionOptions::parse(raw_options, true)?;
+    let profile = if let Some(path) = &options.profile_path {
+        load_session_profile(path, &options)?
+    } else {
+        build_adhoc_profile(&options)?
+    };
+    if !matches!(request(runtime, &Request::Ping {}), Ok(Response::Ok { .. })) {
+        start_service_quiet(runtime, data, default_runtime, false)?;
+    }
+    let action = match request(
+        runtime,
+        &Request::Status {
+            session: Some(name.into()),
+        },
+    )? {
+        Response::Ok { data }
+            if data.get("status").and_then(serde_json::Value::as_str) == Some("active") =>
+        {
+            SessionAction::Reload
+        }
+        Response::Ok { .. } => SessionAction::Resume,
+        Response::Error { code, .. } if code == "unknown_session" => SessionAction::Start,
+        Response::Error { code, message } => return Err(Failure { code, message }),
+        _ => return Err(Failure::new("protocol", "Unexpected service response.")),
+    };
+    let should_warm =
+        (options.unattended_seconds.is_some() || options.warm || profile.warm_on_start)
+            && !profile.credentials.is_empty();
+    let fail_closed = options.unattended_seconds.is_some();
+    let query = match action {
+        SessionAction::Start => Request::Start {
+            name: name.into(),
+            profile,
+        },
+        SessionAction::Resume => Request::Resume {
+            session: name.into(),
+            profile,
+        },
+        SessionAction::Reload => Request::Reload {
+            session: name.into(),
+            profile,
+        },
+    };
+    match request(runtime, &query)? {
+        Response::Ok { .. } => (),
+        Response::Error { code, message } => return Err(Failure { code, message }),
+        _ => return Err(Failure::new("protocol", "Unexpected service response.")),
+    }
+    if should_warm && let Err(error) = warm_credentials(runtime, name) {
+        if fail_closed {
+            let _ = request(
+                runtime,
+                &Request::Stop {
+                    session: name.into(),
+                },
+            );
+        }
+        return Err(error);
+    }
+    show(
+        runtime,
+        &Request::Inspect {
+            session: name.into(),
+        },
+    )
+}
+
+/// Resolves missing credentials upfront when warming or starting unattended.
+/// Already-cached secrets in the daemon are reused without prompting.
 fn establish_session(
     runtime: &Path,
     session: &str,
     query: &Request,
-    options: &SessionOptions,
+    should_warm: bool,
+    fail_closed: bool,
 ) -> Result<i32, Failure> {
-    if options.unattended_seconds.is_none() {
+    if !should_warm {
         return show(runtime, query);
     }
     match request(runtime, query)? {
@@ -338,12 +702,14 @@ fn establish_session(
         _ => return Err(Failure::new("protocol", "Unexpected service response.")),
     }
     if let Err(error) = warm_credentials(runtime, session) {
-        let _ = request(
-            runtime,
-            &Request::Stop {
-                session: session.into(),
-            },
-        );
+        if fail_closed {
+            let _ = request(
+                runtime,
+                &Request::Stop {
+                    session: session.into(),
+                },
+            );
+        }
         return Err(error);
     }
     show(
@@ -382,16 +748,16 @@ fn load_profile(path: &Path) -> Result<Profile, Failure> {
             "Profile exceeds the size limit.",
         ));
     }
-    let mut profile: Profile = serde_json::from_slice(&bytes).map_err(|_| {
+    let mut profile: Profile = serde_json::from_slice(&bytes).map_err(|error| {
         Failure::new(
             "invalid_profile",
-            "Profile must be valid JSON with supported fields.",
+            &format!("Profile must be valid JSON with supported fields ({error})."),
         )
     })?;
     if profile.grant != SessionGrant::default() {
         return Err(Failure::new(
             "invalid_profile",
-            "Unattended access and wider command scopes are set with session options, not in a profile.",
+            "Do not set internal 'grant' in a profile; use command_scope, ttl_seconds, cache_ttl_seconds, or warm_on_start.",
         ));
     }
     profile.validate()?;
@@ -447,16 +813,43 @@ fn show(runtime: &Path, query: &Request) -> Result<i32, Failure> {
     }
 }
 
-fn start_service(runtime: &Path, data: &Path) -> Result<(), Failure> {
+fn start_service(
+    runtime: &Path,
+    data: &Path,
+    default_runtime: bool,
+    force_restart: bool,
+) -> Result<(), Failure> {
+    start_service_quiet(runtime, data, default_runtime, force_restart)?;
+    show(runtime, &Request::Ping {})?;
+    Ok(())
+}
+
+fn start_service_quiet(
+    runtime: &Path,
+    data: &Path,
+    default_runtime: bool,
+    force_restart: bool,
+) -> Result<(), Failure> {
     prepare_runtime(runtime)?;
     if let Ok(Response::Ok { data: status }) = request(runtime, &Request::Ping {}) {
-        // A service whose executable was upgraded in place keeps running the
-        // old code, even when the version string did not change.
-        if status.get("version").and_then(serde_json::Value::as_str)
+        let same_binary = status.get("version").and_then(serde_json::Value::as_str)
             == Some(env!("CARGO_PKG_VERSION"))
-            && status.get("binary_replaced") != Some(&serde_json::Value::Bool(true))
-        {
-            show(runtime, &Request::Ping {})?;
+            && status.get("binary_replaced") != Some(&serde_json::Value::Bool(true));
+        if same_binary && !force_restart {
+            return Ok(());
+        }
+        let active_sessions = status
+            .get("active_sessions")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let cached_secrets = status
+            .get("cached_secrets")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if !force_restart && (active_sessions > 0 || cached_secrets > 0) {
+            eprintln!(
+                "latchrun: keeping running service alive ({active_sessions} active session(s), {cached_secrets} cached secret(s)); run 'latchrun service restart' to cut over to the upgraded binary."
+            );
             return Ok(());
         }
 
@@ -469,40 +862,100 @@ fn start_service(runtime: &Path, data: &Path) -> Result<(), Failure> {
             thread::sleep(Duration::from_millis(20));
         }
     }
-    let mut child = Command::new(env::current_exe()?)
-        .args([
-            "--runtime-dir",
-            runtime.to_str().ok_or_else(usage)?,
-            "--data-dir",
-            data.to_str().ok_or_else(usage)?,
-            "service",
-            "serve",
-        ])
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
+    let exe = env::current_exe()?;
+    let runtime_str = runtime.to_str().ok_or_else(usage)?;
+    let data_str = data.to_str().ok_or_else(usage)?;
+    let mut direct_child = if try_start_systemd(&exe, runtime_str, data_str, default_runtime) {
+        None
+    } else {
+        Some(
+            Command::new(&exe)
+                .args([
+                    "--runtime-dir",
+                    runtime_str,
+                    "--data-dir",
+                    data_str,
+                    "service",
+                    "serve",
+                ])
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()?,
+        )
+    };
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if matches!(request(runtime, &Request::Ping {}), Ok(Response::Ok { .. })) {
-            show(runtime, &Request::Ping {})?;
             return Ok(());
         }
-        if child.try_wait()?.is_some() {
+        if let Some(child) = direct_child.as_mut()
+            && child.try_wait()?.is_some()
+        {
             return Err(Failure::new(
                 "service_start",
                 "Service failed to start; run service serve to inspect safe diagnostics.",
             ));
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Some(child) = direct_child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             return Err(Failure::new("service_start", "Service startup timed out."));
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[cfg(target_os = "linux")]
+fn try_start_systemd(exe: &Path, runtime: &str, data: &str, default_runtime: bool) -> bool {
+    if !default_runtime || env::var_os("LATCHRUN_NO_SYSTEMD").is_some() {
+        return false;
+    }
+    let systemd_run = Path::new("/usr/bin/systemd-run");
+    let user_bus = PathBuf::from(format!(
+        "/run/user/{}/systemd/private",
+        nix::unistd::getuid()
+    ));
+    if !systemd_run.is_file() || !user_bus.exists() {
+        return false;
+    }
+    Command::new(systemd_run)
+        .args([
+            "--user",
+            "--collect",
+            "--description=Latchrun local secrets cache",
+            "--",
+            "/usr/bin/env",
+            "-i",
+        ])
+        .arg(exe)
+        .args([
+            "--runtime-dir",
+            runtime,
+            "--data-dir",
+            data,
+            "service",
+            "serve",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn try_start_systemd(
+    _exe: &Path,
+    _runtime: &str,
+    _data: &str,
+    _default_runtime: bool,
+) -> bool {
+    false
 }
 
 fn run(runtime: &Path, session: &str, arguments: &[&str]) -> Result<i32, Failure> {
@@ -670,14 +1123,19 @@ fn receive_output(reader: &mut BufReader<UnixStream>) -> Result<i32, Failure> {
 
 fn print_help() {
     println!(
-        "Latchrun — scoped credentials and persistent local work sessions.\n\n\
+        "Latchrun — shared in-memory secrets cache and scoped sessions for people and agents.\n\n\
 Usage: latchrun [--runtime-dir PATH] [--data-dir PATH] COMMAND\n\n\
-  service start | serve | status | stop\n\
+  service start [--restart] | restart | serve | status | stop\n\
+  session up NAME [--profile FILE] [--project DIR] [SESSION OPTIONS]\n\
   session start NAME --profile FILE [SESSION OPTIONS]\n\
-  session status [SESSION] | reconnect SESSION | stop SESSION\n\
+  session resume NAME --profile FILE [SESSION OPTIONS]\n\
+  session reload NAME --profile FILE [SESSION OPTIONS]\n\
+  session extend NAME --for DURATION\n\
+  session list | status [SESSION] | reconnect SESSION | refresh SESSION | stop SESSION\n\
+  cache status | list | extend --for DURATION | clear [REFERENCE_OR_ENV]\n\
+  profile check FILE\n\
   run SESSION [--operation ID] [--stdin | --tty] -- /absolute/executable [ARG ...]\n\
   run SESSION [--operation ID] [--stdin | --tty] --shell SCRIPT\n\
-  session refresh SESSION | resume SESSION --profile FILE [SESSION OPTIONS]\n\
   dashboard serve [--port PORT]\n\
   agent serve\n\
   history prune --keep COUNT\n\
@@ -686,16 +1144,16 @@ Usage: latchrun [--runtime-dir PATH] [--data-dir PATH] COMMAND\n\n\
   inspect SESSION\n\
   events [SESSION]\n\
   --help | --version\n\n\
-Session options for start and resume, for leaving agents to work without you:\n\
-\x20\x20--unattended DURATION  Keep the session and credential cache for DURATION (90m, 9h, at most 24h)\n\
-\x20                        and resolve credentials now, so any provider prompt appears immediately.\n\
-\x20\x20--allow any-args       Allow any arguments to the profile's listed executables.\n\
-\x20\x20--allow any-command    Allow any absolute executable, and give it the session's credentials.\n\n\
-Profiles are JSON. Commands and arguments require an exact allowlist match.\n\
-Runs default to null stdin; --stdin streams input and --tty allocates a terminal.\n\
-Reconnect inspects status; it never replays commands or retained output.\n\
-Sessions expire after 1 hour by default. Credential caching is explicit and bounded.\n\
-Enable an OS sandbox explicitly in a profile to enforce filesystem/network policy.\n\
-See README.md for profiles, recovery and the 1Password/SSH workflows."
+Session options (durations accept s, m, h, d, w up to 30d; e.g. 90m, 9h, 7d, 1w):\n\
+\x20\x20--for DURATION         Set session and cache lifetime (lazy resolution on demand).\n\
+\x20\x20--unattended DURATION  Set lifetime and resolve missing credentials immediately.\n\
+\x20\x20--warm                 Resolve missing credentials now (reusing already-cached ones).\n\
+\x20\x20--allow SCOPE          Command scope: exact, any-args, or any-command.\n\
+\x20\x20--inherit-cache        Provide all secrets already cached in the daemon (default for ad-hoc up).\n\
+\x20\x20--no-inherit-cache     Disable inherited daemon secrets in ad-hoc session up.\n\
+\x20\x20--secret NAME=REF      Declare a credential in session up (op://, pass://, file://, fake://).\n\n\
+Cached secrets live only in daemon memory and are shared across sessions by reference.\n\
+New topics reuse already-cached secrets and query providers only for missing ones.\n\
+See README.md for profiles, shared caching, recovery and the 1Password/SSH workflows."
     );
 }

@@ -236,11 +236,30 @@ fn replaced_executable_keeps_serving_until_service_start_restarts_it() {
         );
     }
 
-    let output = Command::new(installation.installed())
+    // `service start` keeps a replaced daemon alive while sessions are active.
+    let kept = Command::new(installation.installed())
         .env_clear()
         .arg("--runtime-dir")
         .arg(&installation.runtime)
         .args(["service", "start"])
+        .output()
+        .unwrap();
+    assert!(kept.status.success(), "{}", describe(&kept));
+    let kept_status: Value = serde_json::from_slice(&kept.stdout).unwrap();
+    assert_eq!(kept_status["binary_replaced"], true);
+    assert!(
+        String::from_utf8_lossy(&kept.stderr).contains("service restart"),
+        "{}",
+        describe(&kept)
+    );
+    assert!(installation.original.try_wait().unwrap().is_none());
+
+    // `service restart` cuts over to the upgraded binary explicitly.
+    let output = Command::new(installation.installed())
+        .env_clear()
+        .arg("--runtime-dir")
+        .arg(&installation.runtime)
+        .args(["service", "restart"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", describe(&output));

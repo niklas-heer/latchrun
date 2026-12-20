@@ -2,7 +2,7 @@
 use crate::{
     image,
     protocol::{Failure, InputMode, Profile, Response, read_frame, write_frame},
-    providers::{self, Credentials, SECRET_LIMIT},
+    providers::{self, Credentials, INHERITED_SECRET_LIMIT, ResolvedEntry, SECRET_LIMIT},
     worktree::Workspace,
 };
 use nix::{
@@ -15,7 +15,7 @@ use nix::{
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     io::{self, BufReader, Read, Write},
     os::unix::{
@@ -47,7 +47,7 @@ pub struct Worker {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerFrame {
     Output { response: Response },
-    Resolved { credentials: Credentials },
+    Resolved { entries: Vec<ResolvedEntry> },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -74,6 +74,7 @@ struct WorkerSpec {
     profile: Profile,
     invocation: Invocation,
     cached_credentials: Option<Credentials>,
+    missing_credentials: BTreeMap<String, String>,
     resolve_only: bool,
 }
 #[derive(Serialize, Deserialize)]
@@ -81,6 +82,7 @@ struct PtySpec {
     profile: Profile,
     argv: Vec<String>,
     workspace: Option<Workspace>,
+    credential_names: Vec<String>,
 }
 
 fn working_directory<'a>(profile: &'a Profile, workspace: Option<&'a Workspace>) -> &'a Path {
@@ -91,21 +93,27 @@ pub fn spawn(
     profile: &Profile,
     invocation: &Invocation,
     cached_credentials: Option<Credentials>,
+    missing_credentials: BTreeMap<String, String>,
 ) -> Result<Worker, Failure> {
     start_guardian(&WorkerSpec {
         profile: profile.clone(),
         invocation: invocation.clone(),
         cached_credentials,
+        missing_credentials,
         resolve_only: false,
     })
 }
 
-/// Starts a guardian that resolves credentials for caching and runs no command.
-pub fn spawn_resolver(profile: &Profile) -> Result<Worker, Failure> {
+/// Starts a guardian that resolves only missing credentials for caching and runs no command.
+pub fn spawn_resolver(
+    profile: &Profile,
+    missing_credentials: BTreeMap<String, String>,
+) -> Result<Worker, Failure> {
     start_guardian(&WorkerSpec {
         profile: profile.clone(),
         invocation: Invocation::default(),
         cached_credentials: None,
+        missing_credentials,
         resolve_only: true,
     })
 }
@@ -305,6 +313,7 @@ impl Supervisor {
             profile: spec.profile.clone(),
             argv: spec.invocation.argv.clone(),
             workspace: spec.invocation.workspace.clone(),
+            credential_names: credentials.keys().cloned().collect(),
         })
         .map_err(|_| worker_failure())?;
         if payload.len() > 65_536 {
@@ -531,9 +540,16 @@ pub fn worker_main() -> Result<(), Failure> {
     setrlimit(Resource::RLIMIT_CORE, 0, 0).map_err(|_| worker_failure())?;
     let mut input = BufReader::new(io::stdin());
     let mut spec: WorkerSpec = read_frame(&mut input)?;
+    let deadline_secs = if spec.resolve_only {
+        spec.profile
+            .timeout_seconds
+            .max(spec.profile.provider_timeout_secs())
+    } else {
+        spec.profile.timeout_seconds
+    };
     let supervisor = Supervisor::start(
         input,
-        Duration::from_secs(spec.profile.timeout_seconds),
+        Duration::from_secs(deadline_secs),
         spec.invocation.input,
     )?;
     let result = spec
@@ -578,6 +594,7 @@ pub fn read_provider(
     executable: &Path,
     arguments: &[&str],
     supervisor: &Supervisor,
+    timeout: Duration,
 ) -> Result<Vec<u8>, Failure> {
     let mut command = clean_command(executable);
     command.args(arguments);
@@ -602,8 +619,11 @@ pub fn read_provider(
     let mut status = None;
     let mut bytes = None;
     let result = loop {
-        if supervisor.cancelled() || start.elapsed() > Duration::from_secs(30) {
+        if supervisor.cancelled() {
             break Err(providers::failure());
+        }
+        if start.elapsed() > timeout {
+            break Err(providers::timeout_failure());
         }
         if status.is_none() {
             match child.try_wait() {
@@ -669,7 +689,7 @@ fn configure_environment(
 ) {
     command
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", profile.child_path())
         .env("LANG", "C")
         .envs(account_environment())
         .envs(&profile.environment)
@@ -689,11 +709,16 @@ pub fn pty_exec_main() -> Result<(), Failure> {
     spec.profile.validate()?;
     spec.profile.authorize(&spec.argv)?;
     let mut credentials = Credentials::new();
-    for name in spec.profile.credentials.keys() {
+    for name in &spec.credential_names {
         let value = std::env::var_os(name).ok_or_else(worker_failure)?;
         credentials.insert(name.clone(), value.into_vec());
     }
-    providers::validate(&spec.profile, &credentials)?;
+    let limit = if spec.profile.inherit_cache {
+        INHERITED_SECRET_LIMIT
+    } else {
+        SECRET_LIMIT
+    };
+    providers::validate_values(&credentials, limit)?;
     let workspace = spec.workspace.as_ref();
     let mut prepared = crate::sandbox::prepare_terminal(&spec.profile, &spec.argv, workspace)?;
     configure_environment(
@@ -718,14 +743,17 @@ pub fn pty_exec_main() -> Result<(), Failure> {
 }
 
 fn execute(spec: &mut WorkerSpec, supervisor: &Supervisor) -> Result<i32, Failure> {
-    let fresh = spec.cached_credentials.is_none();
-    let credentials =
-        providers::resolve(&spec.profile, supervisor, spec.cached_credentials.take())?;
-    if fresh && spec.profile.cache_ttl_seconds > 0 {
+    let (credentials, newly_resolved) = providers::resolve_partial(
+        &spec.profile,
+        supervisor,
+        spec.cached_credentials.take(),
+        &spec.missing_credentials,
+    )?;
+    if !newly_resolved.is_empty() && spec.profile.cache_ttl_seconds > 0 {
         write_frame(
             &mut io::stdout().lock(),
             &WorkerFrame::Resolved {
-                credentials: credentials.clone(),
+                entries: newly_resolved,
             },
         )?;
     }

@@ -98,11 +98,11 @@ Latchrun does not confine every process or agent running as your user, revoke re
 
 ## Service and local storage
 
-`service start` starts a background service; `service serve` runs it in the foreground. `service status` reports health and counts. `service start` restarts a running service whose version differs, or whose executable was replaced on disk (`binary_replaced` in `service status`), for example by a package upgrade; restarting ends its sessions. The default runtime is `/tmp/latchrun-<uid>`; select another with `--runtime-dir PATH` before the command, or `LATCHRUN_RUNTIME_DIR`. Use an absolute path no longer than 80 bytes whose parent exists. An existing runtime directory must be owned by you, mode `0700`, and not a symlink. The socket and metadata journal are owner-only. The runtime contains the lock, socket, `history.json`, and transient journal files during atomic writes. Durable usage analytics live separately in `analytics.sqlite3`; see [data paths and retention](docs/analytics.md#storage-and-lifecycle). Keep the runtime between restarts to retain operation-ID protection; `/tmp` can be cleared by the OS.
+`service start` starts a background service (using a transient `systemd-run --user` unit on Linux when using the default runtime so it survives shell exits); `service serve` runs it in the foreground. `service status` reports health, active sessions, cached secrets, and counts. When the binary was replaced on disk (`binary_replaced: true`), `service start` keeps an active daemon alive if it has active sessions or cached secrets so upgrades do not wipe cached credentials; run `service restart` (or `service start --restart`) when ready to cut over. The default runtime is `/tmp/latchrun-<uid>`; select another with `--runtime-dir PATH` before the command, or `LATCHRUN_RUNTIME_DIR`. Use an absolute path no longer than 80 bytes whose parent exists. An existing runtime directory must be owned by you, mode `0700`, and not a symlink. The socket and metadata journal are owner-only. The runtime contains the lock, socket, `history.json`, and transient journal files during atomic writes. Durable usage analytics live separately in `analytics.sqlite3`; see [data paths and retention](docs/analytics.md#storage-and-lifecycle). Keep the runtime between restarts to retain operation-ID protection; `/tmp` can be cleared by the OS.
 
-## Profiles and exact command policy
+## Profiles and command policy
 
-Profiles are JSON snapshots loaded at session creation or explicit resume. Editing the file does not alter an active session. Unknown fields are rejected. [examples/fake.json](examples/fake.json) is immediately runnable:
+Profiles are JSON snapshots loaded at session creation, resume, reload, or `session up`. Validate a profile locally with `latchrun profile check FILE`. Editing the file does not alter an active session until you run `session reload` or `session up`. Unknown fields are rejected with specific validation errors. [examples/fake.json](examples/fake.json) is immediately runnable:
 
 ```json
 {
@@ -116,13 +116,13 @@ Profiles are JSON snapshots loaded at session creation or explicit resume. Editi
 }
 ```
 
-An executable must be an existing absolute executable. Its canonical path and **every argument** must match one complete command rule. The working directory is the canonical project directory, unless a socket client [selects an admitted worktree](#status-only-runs-and-worktrees). There is no prefix matching, implicit shell evaluation or ambient environment inheritance. Executable contents, scripts, hooks and configuration are not pinned; approve their behavior as well as their names.
+An executable must be an existing absolute executable. By default, each rule matches its canonical executable and exact `args`; a rule can instead set `"args_prefix": [...]` or `"any_args": true`, and can optionally set `"credentials": ["VAR"]` to resolve only a subset of session credentials on demand for that command. A profile can also set top-level defaults: `"command_scope": "exact" | "any_args" | "any_command"` (`commands` may be empty when `any_command`), `"warm_on_start": true`, `"inherit_cache": true`, `"provider_timeout_seconds": 120` (1–600), and `"extra_path": ["/path/to/shims"]` (prepended before `/usr/bin:/bin`). The working directory is the canonical project directory, unless a socket client [selects an admitted worktree](#status-only-runs-and-worktrees). Executable contents, scripts, hooks and configuration are not pinned; approve their behavior as well as their names.
 
-Children receive `HOME`, `USER` and `LOGNAME` from the current OS account, `PATH=/usr/bin:/bin`, `LANG=C`, the profile's explicit non-secret `environment`, declared credentials, and an optional approved `ssh_auth_sock`. The account values come from the account database, never from the caller's environment; they are fixed by Latchrun, cannot be declared by a profile, and are absent when the account has no entry. `inspect` lists them as fixed variables. The home path does not grant additional filesystem access under the optional sandbox. `expose_environment` selects only declared non-secret values to show in inspection and the dashboard; it cannot expose credential values. Environment names use uppercase ASCII letters, digits and underscores. Loader, shell-control and internal control names are reserved, and secret/non-secret declarations cannot overlap. Do not put real secrets in profiles, arguments, names, paths or operation IDs.
+Children receive `HOME`, `USER` and `LOGNAME` from the current OS account, `PATH` (`extra_path` followed by `/usr/bin:/bin`), `LANG=C`, the profile's explicit non-secret `environment`, resolved credentials, and an optional approved `ssh_auth_sock`. The account values come from the account database, never from the caller's environment; they are fixed by Latchrun, cannot be declared by a profile, and are absent when the account has no entry. `inspect` lists them as fixed variables. The home path does not grant additional filesystem access under the optional sandbox. `expose_environment` selects only declared non-secret values to show in inspection and the dashboard; it cannot expose credential values. Environment names use uppercase ASCII letters, digits and underscores. Loader, shell-control and internal control names are reserved, and secret/non-secret declarations cannot overlap. Do not put real secrets in profiles, arguments, names, paths or operation IDs.
 
-Session TTL defaults to 3600 seconds; operation timeout defaults to 300 seconds and includes credential lookup. Both accept 1–86400 seconds. Stop and expiry deny new execution and terminate active commands. Session refresh clears credentials cached for future runs; it does not extend the session TTL or recall credentials already delivered.
+Session TTL defaults to 3600 seconds and accepts **1 second to 30 days** (`2592000` seconds, or `1w`, `7d`, `30d` in CLI flags); operation timeout defaults to 300 seconds (1–86400). Stop and expiry deny new execution and terminate active commands, while keeping unexpired secrets in the daemon's shared cache until their cache TTL expires or you clear them. `session extend NAME --for 1w` extends an active session and its cached secrets without re-prompting. `session reload NAME --profile FILE` updates an active session in place while preserving cached secrets. `session refresh NAME` clears cached entries for that session's declared credentials.
 
-## Providers and credential lifetime
+## Providers and shared secret cache
 
 Each profile chooses one provider for its declared credentials:
 
@@ -133,39 +133,55 @@ Each profile chooses one provider for its declared credentials:
 | `file` | `file:///absolute/path` | Reads an existing same-user regular file, with no symlink or group/other permissions; preserves all bytes, including a trailing newline. |
 | `password_store` | `pass://entry`, explicit absolute `provider_path` to `pass` | Runs `pass show entry`; uses only the first line and discards notes. Traversal, absolute entries and option-like entries are rejected. |
 
-The 1Password adapter follows the official [read command](https://www.1password.dev/cli/reference/commands/read). External providers receive a minimal environment with HOME from the OS account; ambient `OP_*` tokens and parent-shell configuration are not inherited. Provider stdout is private and bounded, stderr is discarded, and failures return fixed instructions. Each external reference has a 30-second timeout within the operation deadline. Empty values, NUL bytes and total credentials above 64 KiB are rejected. The file provider reads operator-managed files; Latchrun does not create a credential store.
+The 1Password adapter follows the official [read command](https://www.1password.dev/cli/reference/commands/read). External providers receive a minimal environment with HOME from the OS account; ambient `OP_*` tokens and parent-shell configuration are not inherited. Provider stdout is private and bounded, stderr is discarded, and failures return `provider_timeout` or `provider_unavailable`. Each external reference defaults to a **120-second** timeout (configurable via `provider_timeout_seconds`, 1–600). Empty values, NUL bytes and total credentials above 64 KiB per resolution are rejected. The file provider reads operator-managed files; Latchrun does not create a credential store.
 
-`cache_ttl_seconds` defaults to **0**, meaning a fresh lookup for every operation. Set 1–900 to opt into a session-scoped, in-memory cache; only [`--unattended`](#leaving-agents-to-work-unattended) can exceed 900 seconds. Its absolute deadline starts at resolution and is not extended by reuse. Refresh, stop, expiry, resume and service restart clear it; a late lookup cannot repopulate a cleared generation. Cached values are never journaled or returned by inspection. Core dumps are disabled for the service, guardians and their children; memory zeroization and protection from OS swap are not promised.
+`cache_ttl_seconds` defaults to **0** in raw profile JSON, meaning a fresh lookup for every operation. Set `1` up to `ttl_seconds` (up to **30 days**) — or pass `--for 1w` / `--unattended 1w` — to store resolved secrets in the **daemon-wide in-memory cache**, keyed by `(provider, reference)`:
+
+- **Partial on-demand resolution:** When any session warms or runs a command, Latchrun reuses every secret already cached in the daemon and queries the provider **only for missing or expired references**.
+- **New topics & shared cache:** Set `"inherit_cache": true` (or `--inherit-cache`, the default for ad-hoc `session up` without a profile) to provide all currently cached daemon secrets to a new topic while querying providers only for newly added secrets.
+- **Inspect & extend:** Use `latchrun cache status` (or `cache list`) to inspect cached references and expiry without revealing values, `latchrun cache extend --for 1w` to keep them warm without re-authenticating, and `latchrun cache clear [REFERENCE_OR_ENV]` to evict one or all secrets.
+- **RAM only:** Cached values live strictly in daemon memory across sleep/wake cycles. They are never journaled or returned by inspection, and a service stop or OS reboot clears them. Core dumps are disabled for the service, guardians and their children; memory zeroization and protection from OS swap are not promised.
 
 Latchrun does not keep provider authorization alive or detect password-manager lock for cached/already delivered values. Provider lock and rotation affect fresh lookups according to provider policy. Stopping a child does not revoke its credential at the remote service.
 
-## Leaving agents to work unattended
+## Frictionless sessions and unattended work
 
-To step away while agents keep working, decide how long and how much when you start the session:
+Use `session up` to ensure a session is running in one idempotent command (it auto-starts the service, starts/resumes/reloads the session, and preserves already-cached secrets):
 
 ```sh
-latchrun session start night --profile profile.json --unattended 9h --allow any-args
+# With a project profile (kept for a week, warmed once):
+latchrun session up leitstand --profile .latchrun/local.json --for 1w --warm
+
+# Ad-hoc topic session (inherits all cached secrets, queries only NEW_KEY on demand):
+latchrun session up new-topic --for 1w --secret NEW_KEY=op://Private/Item/field
+
+# Extend later without re-authenticating:
+latchrun session extend leitstand --for 1w
+latchrun cache extend --for 1w
 ```
 
-`session start` and `session resume` accept these options. They cannot be set in a profile file.
+`session start`, `session resume`, `session reload`, and `session up` accept these options (durations support `s`, `m`, `h`, `d`, `w` up to `30d`):
 
 | Option | Effect |
 | --- | --- |
-| `--unattended DURATION` | Sets the session and its credential cache to `DURATION` (`45m`, `9h`, at most `24h`) and resolves every credential before returning, so any password-manager prompt appears while you are there. If resolution fails, the session stops and the command exits non-zero; fix the provider and use `session resume` with the same options. |
-| `--allow any-args` | Allows any arguments to the executables listed in the profile. |
-| `--allow any-command` | Allows any absolute executable. Every command the agent runs receives the session's credentials. |
+| `--for DURATION` | Sets the session and its cache lifetime to `DURATION` (`90m`, `9h`, `7d`, `1w`, up to `30d`) with lazy resolution on demand. |
+| `--unattended DURATION` | Sets lifetime and resolves missing credentials immediately before returning (failing closed if resolution fails). |
+| `--warm` | Resolves any missing credentials now, reusing already-cached secrets. |
+| `--allow SCOPE` | Sets command scope: `exact`, `any-args`, or `any-command`. |
+| `--inherit-cache` | Injects all secrets already cached in the daemon (default for ad-hoc `session up` without `--profile`). |
+| `--secret NAME=REF` | Adds a credential (`op://`, `pass://`, `file://`, `fake://`) in `session up`. |
 
-With `--unattended`, the command prints `inspect` output showing `unattended`, `command_scope` and `cache_expires_at`. Check it before leaving. A widened session records an `access_widened` event. `latchrun session stop night` ends the grant at any time.
+`latchrun session list` aliases `session status`. `latchrun session stop NAME` ends a session at any time, and `latchrun cache clear` wipes cached secrets immediately.
 
-Understand what this gives up. The resolved credentials stay in the service's memory for the whole duration, and locking your password manager does not remove them. `--allow any-command` makes an agent's judgment and the credentials' remote scope the only limits, apart from an enabled sandbox, which still applies.
+Understand the tradeoff: resolved credentials stay in daemon memory for the configured duration across sleep/wake, and locking your password manager does not remove them until expiry, `cache clear`, `session refresh`, or a service restart/reboot. `--allow any-command` makes an agent's judgment and the credentials' remote scope the only limits unless an OS sandbox is enabled.
 
-It does not cover everything a night of work may need:
+Keep in mind:
 
-- The machine has to stay awake for commands to run. Time asleep counts toward every session and credential cache lifetime, and unattended sessions also expire by wall clock, so sleep does not extend them.
+- Time asleep counts toward session and cache lifetimes (`CLOCK_BOOTTIME` / `CLOCK_MONOTONIC`), so a `1w` or `30d` lifetime lets you sleep and wake up without re-authenticating.
 - SSH signatures through `ssh_auth_sock` are not cached and follow the SSH agent's own approval policy.
 - `timeout_seconds` still limits each command, so raise it in the profile for long builds.
-- `session refresh`, including the `latchrun_refresh` agent tool, clears the cache, and the next lookup needs the provider again.
-- A service restart ends the grant. `session resume` needs the options again.
+- `session refresh` (including the `latchrun_refresh` agent tool) clears that session's cached credentials; `cache clear` clears one or all cached secrets.
+- A full OS reboot or `service restart` clears daemon memory.
 
 ## Interactive input and shells
 

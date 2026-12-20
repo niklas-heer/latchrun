@@ -551,25 +551,41 @@ fn allow_scopes_widen_commands_only_as_far_as_requested() {
 }
 
 #[test]
-fn relaxations_need_session_options_and_stay_bounded() {
+fn relaxations_stay_bounded_and_allow_up_to_30_days() {
     let service = Service::start();
 
-    // A profile file can neither carry a grant nor exceed the attended cache limit.
+    // A profile file cannot carry the internal grant struct directly.
     let mut smuggled = service.profile("true");
     smuggled["grant"] = json!({"command_scope":"any_command"});
     let path = write_profile(&service, "smuggled.json", &smuggled);
     let result = captured(&service, &["session", "start", "a", "--profile", &path]);
     assert!(String::from_utf8_lossy(&result.stderr).contains("invalid_profile"));
 
-    let mut long_cache = service.profile("true");
-    long_cache["cache_ttl_seconds"] = json!(901);
-    let path = write_profile(&service, "cache.json", &long_cache);
+    // Cache TTL can match session TTL up to 30 days, but never exceed ttl_seconds.
+    let mut week_cache = service.profile("true");
+    week_cache["ttl_seconds"] = json!(7 * 86_400);
+    week_cache["cache_ttl_seconds"] = json!(7 * 86_400);
+    let path = write_profile(&service, "week.json", &week_cache);
+    assert!(
+        captured(&service, &["session", "start", "week", "--profile", &path])
+            .status
+            .success()
+    );
+
+    let mut over_ttl = service.profile("true");
+    over_ttl["ttl_seconds"] = json!(3600);
+    over_ttl["cache_ttl_seconds"] = json!(3601);
+    let path = write_profile(&service, "over.json", &over_ttl);
     let result = captured(&service, &["session", "start", "b", "--profile", &path]);
-    assert!(String::from_utf8_lossy(&result.stderr).contains("invalid_profile"));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("invalid_profile"), "{stderr}");
+    assert!(stderr.contains("cache_ttl_seconds"), "{stderr}");
 
     let path = write_profile(&service, "plain.json", &service.profile("true"));
     for options in [
-        &["--unattended", "25h"][..],
+        &["--unattended", "31d"][..],
+        &["--unattended", "5w"],
+        &["--for", "31d"],
         &["--unattended", "0h"],
         &["--unattended", "9"],
         &["--unattended", "soon"],
@@ -577,6 +593,7 @@ fn relaxations_need_session_options_and_stay_bounded() {
         &["--allow", "everything"],
         &["--allow", "any-args", "--allow", "any-command"],
         &["--unattended", "1h", "--unattended", "2h"],
+        &["--for", "1w", "--unattended", "1h"],
     ] {
         let mut args = vec!["session", "start", "c", "--profile", &path];
         args.extend_from_slice(options);
@@ -587,4 +604,517 @@ fn relaxations_need_session_options_and_stay_bounded() {
             "{options:?}: {result:?}"
         );
     }
+}
+
+fn counting_pass_provider(service: &Service) -> (PathBuf, PathBuf) {
+    let log = service.root.join("pass-calls.log");
+    let script = service.root.join("counting-pass");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = show ] || exit 9\nprintf '%s\\n' \"$2\" >> \"{}\"\nprintf 'val-%s\\n' \"$2\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    (script, log)
+}
+
+#[test]
+fn shared_daemon_cache_reuses_secrets_and_queries_only_new_ones() {
+    let service = Service::start();
+    let (pass_bin, call_log) = counting_pass_provider(&service);
+
+    // Topic A resolves alpha and beta and caches them for 1w.
+    let first_script = "test \"$ALPHA\" = val-alpha && test \"$BETA\" = val-beta && printf ab-ok";
+    let mut profile_a = service.profile(first_script);
+    profile_a["provider"] = json!("password_store");
+    profile_a["provider_path"] = json!(&pass_bin);
+    profile_a["credentials"] = json!({"ALPHA": "pass://alpha", "BETA": "pass://beta"});
+    let path_a = write_profile(&service, "topic-a.json", &profile_a);
+    let started_a = captured(
+        &service,
+        &[
+            "session",
+            "start",
+            "topic-a",
+            "--profile",
+            &path_a,
+            "--for",
+            "1w",
+            "--warm",
+        ],
+    );
+    assert!(started_a.status.success(), "{started_a:?}");
+    let calls: Vec<String> = fs::read_to_string(&call_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(calls, vec!["alpha", "beta"]);
+
+    // Topic B declares alpha (already cached!) and gamma (new). Only gamma hits the provider.
+    let second_script =
+        "test \"$ALPHA\" = val-alpha && test \"$GAMMA\" = val-gamma && printf ag-ok";
+    let mut profile_b = service.profile(second_script);
+    profile_b["provider"] = json!("password_store");
+    profile_b["provider_path"] = json!(&pass_bin);
+    profile_b["credentials"] = json!({"ALPHA": "pass://alpha", "GAMMA": "pass://gamma"});
+    let path_b = write_profile(&service, "topic-b.json", &profile_b);
+    let started_b = captured(
+        &service,
+        &[
+            "session",
+            "start",
+            "topic-b",
+            "--profile",
+            &path_b,
+            "--for",
+            "7d",
+            "--warm",
+        ],
+    );
+    assert!(started_b.status.success(), "{started_b:?}");
+    let calls: Vec<String> = fs::read_to_string(&call_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(calls, vec!["alpha", "beta", "gamma"]);
+
+    let run_b = captured(
+        &service,
+        &[
+            "run",
+            "topic-b",
+            "--operation",
+            "run-b",
+            "--",
+            "/bin/sh",
+            "-c",
+            second_script,
+        ],
+    );
+    assert!(run_b.status.success(), "{run_b:?}");
+    assert_eq!(run_b.stdout, b"ag-ok");
+
+    // Topic C is an ad-hoc session (no profile): inherits all cached secrets with 0 provider calls.
+    let up_c = captured(
+        &service,
+        &[
+            "session",
+            "up",
+            "topic-c",
+            "--project",
+            service.project.to_str().unwrap(),
+            "--for",
+            "1w",
+        ],
+    );
+    assert!(up_c.status.success(), "{up_c:?}");
+    let check_all = "test \"$ALPHA\" = val-alpha && test \"$BETA\" = val-beta && test \"$GAMMA\" = val-gamma && printf all-ok";
+    let run_c = captured(
+        &service,
+        &[
+            "run",
+            "topic-c",
+            "--operation",
+            "run-c",
+            "--",
+            "/bin/sh",
+            "-c",
+            check_all,
+        ],
+    );
+    assert!(run_c.status.success(), "{run_c:?}");
+    assert_eq!(run_c.stdout, b"all-ok");
+    // Still only 3 total provider calls across all three topics.
+    assert_eq!(fs::read_to_string(&call_log).unwrap().lines().count(), 3);
+}
+
+#[test]
+fn cache_commands_extend_reload_and_clear_without_reprompting() {
+    let service = Service::start();
+    let (pass_bin, call_log) = counting_pass_provider(&service);
+
+    let first_script = "test \"$ALPHA\" = val-alpha && printf first";
+    let mut profile = service.profile(first_script);
+    profile["provider"] = json!("password_store");
+    profile["provider_path"] = json!(&pass_bin);
+    profile["credentials"] = json!({"ALPHA": "pass://alpha", "BETA": "pass://beta"});
+    let path = write_profile(&service, "cache-ops.json", &profile);
+    assert!(
+        captured(
+            &service,
+            &[
+                "session",
+                "start",
+                "work",
+                "--profile",
+                &path,
+                "--for",
+                "1w",
+                "--warm",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert_eq!(fs::read_to_string(&call_log).unwrap().lines().count(), 2);
+
+    // Cache status shows metadata, never secret values.
+    let cache_status = captured(&service, &["cache", "status"]);
+    assert!(cache_status.status.success(), "{cache_status:?}");
+    let status_text = String::from_utf8(cache_status.stdout).unwrap();
+    assert!(!status_text.contains("val-alpha"), "{status_text}");
+    let status_json: Value = serde_json::from_str(&status_text).unwrap();
+    assert_eq!(status_json["count"], 2);
+
+    // Extending cache and session works without re-querying the provider.
+    assert!(
+        captured(&service, &["cache", "extend", "--for", "2w"])
+            .status
+            .success()
+    );
+    assert!(
+        captured(&service, &["session", "extend", "work", "--for", "2w"])
+            .status
+            .success()
+    );
+
+    // Reloading with an added command keeps the cache warm.
+    let second_script = "test \"$ALPHA\" = val-alpha && printf reloaded";
+    profile["commands"] = json!([
+        {"executable": "/bin/sh", "args": ["-c", first_script]},
+        {"executable": "/bin/sh", "args": ["-c", second_script]}
+    ]);
+    let path2 = write_profile(&service, "cache-ops-2.json", &profile);
+    assert!(
+        captured(
+            &service,
+            &[
+                "session",
+                "reload",
+                "work",
+                "--profile",
+                &path2,
+                "--for",
+                "1w",
+            ],
+        )
+        .status
+        .success()
+    );
+    let run_reloaded = captured(
+        &service,
+        &[
+            "run",
+            "work",
+            "--operation",
+            "run-reloaded",
+            "--",
+            "/bin/sh",
+            "-c",
+            second_script,
+        ],
+    );
+    assert!(run_reloaded.status.success(), "{run_reloaded:?}");
+    assert_eq!(run_reloaded.stdout, b"reloaded");
+    assert_eq!(fs::read_to_string(&call_log).unwrap().lines().count(), 2);
+
+    // Clearing one secret removes only that entry.
+    let cleared = captured(&service, &["cache", "clear", "BETA"]);
+    assert!(cleared.status.success(), "{cleared:?}");
+    let cleared_json: Value = serde_json::from_slice(&cleared.stdout).unwrap();
+    assert_eq!(cleared_json["removed"], 1);
+    assert_eq!(cleared_json["remaining"], 1);
+}
+
+#[test]
+fn on_demand_per_command_credentials_resolve_only_needed_secrets() {
+    let service = Service::start();
+    let (pass_bin, call_log) = counting_pass_provider(&service);
+
+    let cmd_a = "test \"$ALPHA\" = val-alpha && test -z \"$BETA\" && printf only-a";
+    let cmd_b = "test \"$BETA\" = val-beta && test -z \"$ALPHA\" && printf only-b";
+    let profile = json!({
+        "project": service.project,
+        "purpose": "on-demand credentials",
+        "ttl_seconds": 3600,
+        "cache_ttl_seconds": 3600,
+        "timeout_seconds": 10,
+        "provider": "password_store",
+        "provider_path": pass_bin,
+        "credentials": {
+            "ALPHA": "pass://alpha",
+            "BETA": "pass://beta"
+        },
+        "commands": [
+            {"executable": "/bin/sh", "args": ["-c", cmd_a], "credentials": ["ALPHA"]},
+            {"executable": "/bin/sh", "args": ["-c", cmd_b], "credentials": ["BETA"]}
+        ]
+    });
+    let path = write_profile(&service, "ondemand.json", &profile);
+    assert!(
+        captured(&service, &["session", "start", "od", "--profile", &path])
+            .status
+            .success()
+    );
+    // Starting lazily made zero provider calls.
+    assert!(!call_log.exists());
+
+    // First command only resolves ALPHA.
+    let out_a = captured(
+        &service,
+        &[
+            "run",
+            "od",
+            "--operation",
+            "op-a",
+            "--",
+            "/bin/sh",
+            "-c",
+            cmd_a,
+        ],
+    );
+    assert!(out_a.status.success(), "{out_a:?}");
+    assert_eq!(out_a.stdout, b"only-a");
+    assert_eq!(fs::read_to_string(&call_log).unwrap().trim(), "alpha");
+
+    // Second command resolves BETA on demand.
+    let out_b = captured(
+        &service,
+        &[
+            "run",
+            "od",
+            "--operation",
+            "op-b",
+            "--",
+            "/bin/sh",
+            "-c",
+            cmd_b,
+        ],
+    );
+    assert!(out_b.status.success(), "{out_b:?}");
+    assert_eq!(out_b.stdout, b"only-b");
+    let calls: Vec<String> = fs::read_to_string(&call_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(calls, vec!["alpha", "beta"]);
+}
+
+#[test]
+fn profile_rules_support_prefix_any_args_extra_path_check_and_specific_errors() {
+    let service = Service::start();
+    let extra_bin = service.project.join("extra-bin");
+    fs::create_dir(&extra_bin).unwrap();
+    let custom_tool = extra_bin.join("my-custom-tool");
+    fs::write(&custom_tool, "#!/bin/sh\nprintf 'tool:%s' \"$1\"\n").unwrap();
+    fs::set_permissions(&custom_tool, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let profile = json!({
+        "project": service.project,
+        "purpose": "rule features",
+        "ttl_seconds": 604_800,
+        "cache_ttl_seconds": 604_800,
+        "timeout_seconds": 10,
+        "provider": "fake",
+        "credentials": {},
+        "extra_path": [extra_bin],
+        "commands": [
+            {"executable": "/bin/echo", "args_prefix": ["hello"]},
+            {"executable": "/bin/sh", "any_args": true}
+        ]
+    });
+    let path = write_profile(&service, "rules.json", &profile);
+
+    // profile check validates cleanly without needing a session.
+    let checked = captured(&service, &["profile", "check", &path]);
+    assert!(checked.status.success(), "{checked:?}");
+    let checked_json: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(checked_json["valid"], true);
+    assert_eq!(checked_json["ttl_seconds"], 604_800);
+
+    assert!(
+        captured(&service, &["session", "start", "rules", "--profile", &path])
+            .status
+            .success()
+    );
+    // args_prefix matches matching prefix and rejects non-matching prefix.
+    let ok_prefix = captured(
+        &service,
+        &[
+            "run",
+            "rules",
+            "--operation",
+            "p1",
+            "--",
+            "/bin/echo",
+            "hello",
+            "world",
+        ],
+    );
+    assert!(ok_prefix.status.success(), "{ok_prefix:?}");
+    assert_eq!(ok_prefix.stdout, b"hello world\n");
+    let bad_prefix = captured(
+        &service,
+        &[
+            "run",
+            "rules",
+            "--operation",
+            "p2",
+            "--",
+            "/bin/echo",
+            "bye",
+        ],
+    );
+    assert!(!bad_prefix.status.success());
+
+    // any_args + extra_path finds my-custom-tool on PATH!
+    let ok_path = captured(
+        &service,
+        &[
+            "run",
+            "rules",
+            "--operation",
+            "p3",
+            "--",
+            "/bin/sh",
+            "-c",
+            "my-custom-tool ok",
+        ],
+    );
+    assert!(ok_path.status.success(), "{ok_path:?}");
+    assert_eq!(ok_path.stdout, b"tool:ok");
+
+    // Specific invalid_profile error names the reserved variable.
+    let mut bad_env = service.profile("true");
+    bad_env["environment"] = json!({"HOME": "/tmp"});
+    let bad_path = write_profile(&service, "bad-env.json", &bad_env);
+    let err = captured(&service, &["profile", "check", &bad_path]);
+    assert!(!err.status.success());
+    let stderr = String::from_utf8_lossy(&err.stderr);
+    assert!(stderr.contains("invalid_profile"), "{stderr}");
+    assert!(stderr.contains("HOME"), "{stderr}");
+}
+
+#[test]
+fn provider_timeout_returns_distinct_error_code() {
+    let service = Service::start();
+    let slow_pass = service.root.join("slow-pass");
+    fs::write(&slow_pass, "#!/bin/sh\nsleep 5\nprintf 'late\\n'\n").unwrap();
+    fs::set_permissions(&slow_pass, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut profile = service.profile("printf '%s' \"$TOKEN\"");
+    profile["provider"] = json!("password_store");
+    profile["provider_path"] = json!(&slow_pass);
+    profile["provider_timeout_seconds"] = json!(1);
+    profile["timeout_seconds"] = json!(10);
+    profile["credentials"] = json!({"TOKEN": "pass://slow"});
+    let path = write_profile(&service, "slow.json", &profile);
+
+    assert!(
+        captured(&service, &["session", "start", "slow", "--profile", &path])
+            .status
+            .success()
+    );
+    let res = captured(
+        &service,
+        &[
+            "run",
+            "slow",
+            "--operation",
+            "slow-op",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf '%s' \"$TOKEN\"",
+        ],
+    );
+    assert!(!res.status.success());
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(stderr.contains("provider_timeout"), "{stderr}");
+}
+
+#[test]
+fn session_up_auto_starts_service_and_is_idempotent() {
+    let root = PathBuf::from(format!(
+        "/tmp/lr-up-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let project = root.with_extension("project");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let run_cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_latchrun"))
+            .env_clear()
+            .arg("--runtime-dir")
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // session up starts the service automatically and creates an ad-hoc 1w session.
+    let up1 = run_cli(&[
+        "session",
+        "up",
+        "my-topic",
+        "--project",
+        project.to_str().unwrap(),
+        "--for",
+        "1w",
+        "--secret",
+        "TOKEN=fake://demo",
+        "--warm",
+    ]);
+    assert!(up1.status.success(), "{up1:?}");
+    let view1: Value = serde_json::from_slice(&up1.stdout).unwrap();
+    assert_eq!(view1["command_scope"], "any_command");
+    assert_eq!(view1["inherit_cache"], true);
+    assert_eq!(view1["cache_ttl_seconds"], 604_800);
+
+    // Calling session up again on an active session reloads cleanly.
+    let up2 = run_cli(&[
+        "session",
+        "up",
+        "my-topic",
+        "--project",
+        project.to_str().unwrap(),
+        "--for",
+        "1w",
+    ]);
+    assert!(up2.status.success(), "{up2:?}");
+
+    // session list works as an alias for session status.
+    let listed = run_cli(&["session", "list"]);
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("my-topic"));
+
+    // Stopping and calling session up resumes cleanly.
+    assert!(run_cli(&["session", "stop", "my-topic"]).status.success());
+    let up3 = run_cli(&[
+        "session",
+        "up",
+        "my-topic",
+        "--project",
+        project.to_str().unwrap(),
+        "--for",
+        "1w",
+    ]);
+    assert!(up3.status.success(), "{up3:?}");
+
+    let _ = run_cli(&["service", "stop"]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while root.join("service.sock").exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&project);
 }

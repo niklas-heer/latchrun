@@ -10,7 +10,10 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const MAX_FRAME: usize = 1_048_576;
-const MAX_ATTENDED_CACHE_SECONDS: u64 = 900;
+pub const MAX_LIFETIME_SECONDS: u64 = 30 * 86_400;
+pub const MAX_TIMEOUT_SECONDS: u64 = 86_400;
+pub const DEFAULT_PROVIDER_TIMEOUT_SECONDS: u64 = 120;
+pub const MAX_PROVIDER_TIMEOUT_SECONDS: u64 = 600;
 
 #[derive(Debug)]
 pub struct Failure {
@@ -44,7 +47,7 @@ impl From<std::io::Error> for Failure {
     }
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     #[default]
@@ -106,12 +109,37 @@ pub struct GitHttps {
     pub token_env: String,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandRule {
     pub executable: PathBuf,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Match any arguments passed to this executable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any_args: bool,
+    /// Match arguments that start with this prefix.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args_prefix: Vec<String>,
+    /// Optional subset of declared session credentials to resolve on demand for this rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<Vec<String>>,
+}
+
+impl CommandRule {
+    #[must_use]
+    pub fn matches(&self, path: &Path, arguments: &[String]) -> bool {
+        if self.executable != path {
+            return false;
+        }
+        if self.any_args {
+            true
+        } else if !self.args_prefix.is_empty() {
+            arguments.starts_with(&self.args_prefix)
+        } else {
+            self.args == arguments
+        }
+    }
 }
 
 /// How far a session may depart from the profile's exact command rules.
@@ -124,7 +152,12 @@ pub enum CommandScope {
     AnyCommand,
 }
 
-/// Per-session relaxations chosen on the command line; a profile file cannot carry them.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if requires &T
+const fn is_exact_scope(scope: &CommandScope) -> bool {
+    matches!(scope, CommandScope::Exact)
+}
+
+/// Per-session relaxations chosen on the command line or profile defaults.
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SessionGrant {
@@ -144,6 +177,7 @@ pub struct Profile {
     pub provider: Provider,
     #[serde(default)]
     pub credentials: BTreeMap<String, String>,
+    #[serde(default)]
     pub commands: Vec<CommandRule>,
     #[serde(default)]
     pub op_path: Option<PathBuf>,
@@ -153,6 +187,8 @@ pub struct Profile {
     pub timeout_seconds: u64,
     #[serde(default)]
     pub cache_ttl_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_timeout_seconds: Option<u64>,
     #[serde(default)]
     pub provider_path: Option<PathBuf>,
     #[serde(default)]
@@ -167,6 +203,19 @@ pub struct Profile {
     pub git_https: Option<GitHttps>,
     #[serde(default)]
     pub grant: SessionGrant,
+    /// Profile-level default command scope; CLI `--allow` overrides it.
+    #[serde(default, skip_serializing_if = "is_exact_scope")]
+    pub command_scope: CommandScope,
+    /// Resolve missing credentials when the session starts or reloads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub warm_on_start: bool,
+    /// Inject all currently cached daemon secrets into commands in this session;
+    /// explicit session credentials override on env-name conflict.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherit_cache: bool,
+    /// Additional directories prepended to child `PATH` before `/usr/bin:/bin`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_path: Vec<PathBuf>,
     /// Directories below which a run may select a worktree of the project's
     /// repository as its working directory. Empty allows none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -174,6 +223,7 @@ pub struct Profile {
 }
 
 const MAX_WORKTREE_ROOTS: usize = 16;
+const MAX_EXTRA_PATH: usize = 32;
 
 const fn default_ttl() -> u64 {
     3600
@@ -183,109 +233,295 @@ const fn default_timeout() -> u64 {
 }
 
 impl Profile {
-    pub fn validate(&mut self) -> Result<(), Failure> {
-        let cache_limit = if self.grant.unattended {
-            self.ttl_seconds
-        } else {
-            MAX_ATTENDED_CACHE_SECONDS
+    #[must_use]
+    pub const fn effective_command_scope(&self) -> CommandScope {
+        match self.grant.command_scope {
+            CommandScope::Exact => self.command_scope,
+            scope => scope,
+        }
+    }
+
+    #[must_use]
+    pub const fn provider_timeout_secs(&self) -> u64 {
+        match self.provider_timeout_seconds {
+            Some(seconds) => seconds,
+            None => DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+        }
+    }
+
+    #[must_use]
+    pub fn child_path(&self) -> String {
+        if self.extra_path.is_empty() {
+            return "/usr/bin:/bin".into();
+        }
+        let mut parts: Vec<String> = self
+            .extra_path
+            .iter()
+            .filter_map(|dir| dir.to_str().map(str::to_owned))
+            .collect();
+        parts.push("/usr/bin".into());
+        parts.push("/bin".into());
+        parts.join(":")
+    }
+
+    /// Returns the subset of declared session credentials needed for `argv`.
+    /// When a matching command rule specifies `credentials`, only those entries
+    /// are resolved on demand; otherwise all declared session credentials apply.
+    #[must_use]
+    pub fn required_credentials(&self, argv: &[String]) -> BTreeMap<String, String> {
+        let Some((executable, arguments)) = argv.split_first() else {
+            return self.credentials.clone();
         };
-        if !(1..=86400).contains(&self.ttl_seconds)
-            || !(1..=86400).contains(&self.timeout_seconds)
-            || self.purpose.is_empty()
-            || self.purpose.len() > 256
-            || self.credentials.len() > 32
-            || self.commands.is_empty()
-            || self.commands.len() > 64
-            || self.cache_ttl_seconds > cache_limit
-        {
-            return Err(invalid_profile());
-        }
-        self.project = canonical_absolute(&self.project)?;
+        let Ok(path) = executable_path(Path::new(executable)) else {
+            return self.credentials.clone();
+        };
+        let matched = self
+            .commands
+            .iter()
+            .find(|rule| rule.matches(&path, arguments));
+        let Some(names) = matched.and_then(|rule| rule.credentials.as_ref()) else {
+            return self.credentials.clone();
+        };
+        names
+            .iter()
+            .filter_map(|name| {
+                self.credentials
+                    .get(name)
+                    .map(|reference| (name.clone(), reference.clone()))
+            })
+            .collect()
+    }
+
+    pub fn validate(&mut self) -> Result<(), Failure> {
+        self.validate_limits()?;
+        self.project = canonical_absolute_for(&self.project, "project")?;
         if !self.project.is_dir() {
-            return Err(invalid_profile());
+            return Err(invalid_profile_reason(
+                "project must be an existing directory.",
+            ));
         }
-        for rule in &mut self.commands {
-            rule.executable = executable_path(&rule.executable)?;
-            validate_args(&rule.args)?;
-        }
-        for (name, reference) in &self.credentials {
-            if name == "TERM"
-                || !valid_env(name)
-                || reference.len() > 2048
-                || reference.contains(['\0', '\n', '\r'])
-            {
-                return Err(invalid_profile());
-            }
-            match self.provider {
-                Provider::Fake => validate_id(
-                    reference
-                        .strip_prefix("fake://")
-                        .ok_or_else(invalid_profile)?,
-                )?,
-                Provider::OnePassword => {
-                    if !reference.starts_with("op://") || reference.len() <= 5 {
-                        return Err(invalid_profile());
-                    }
-                }
-                Provider::File => {
-                    let path = reference
-                        .strip_prefix("file://")
-                        .ok_or_else(invalid_profile)?;
-                    if !Path::new(path).is_absolute() {
-                        return Err(invalid_profile());
-                    }
-                }
-                Provider::PasswordStore => {
-                    let entry = reference
-                        .strip_prefix("pass://")
-                        .ok_or_else(invalid_profile)?;
-                    if entry.is_empty()
-                        || entry.starts_with(['-', '/'])
-                        || entry.split('/').any(|part| part == ".." || part.is_empty())
-                    {
-                        return Err(invalid_profile());
-                    }
-                }
-            }
-        }
-        if matches!(self.provider, Provider::OnePassword) && !self.credentials.is_empty() {
-            self.op_path = Some(executable_path(
-                self.op_path.as_ref().ok_or_else(invalid_profile)?,
-            )?);
-        } else if self.op_path.is_some() {
-            return Err(invalid_profile());
-        }
-        if matches!(self.provider, Provider::PasswordStore) {
-            self.provider_path = Some(executable_path(
-                self.provider_path.as_ref().ok_or_else(invalid_profile)?,
-            )?);
-        } else if self.provider_path.is_some() {
-            return Err(invalid_profile());
-        }
+        self.validate_commands()?;
+        self.validate_credentials()?;
+        self.validate_providers()?;
         if let Some(shell) = &mut self.shell {
-            shell.executable = executable_path(&shell.executable)?;
-            validate_args(&shell.args)?;
+            shell.executable = executable_path_for(&shell.executable, "shell.executable")?;
+            validate_args_for(&shell.args, "shell.args")?;
         }
         self.validate_environment()?;
+        self.validate_extra_path()?;
         self.validate_worktree_roots()?;
         if let Some(path) = &mut self.ssh_auth_sock {
-            *path = canonical_absolute(path)?;
+            *path = canonical_absolute_for(path, "ssh_auth_sock")?;
             if !fs::metadata(path)?.file_type().is_socket() {
-                return Err(invalid_profile());
+                return Err(invalid_profile_reason(
+                    "ssh_auth_sock must be an existing Unix domain socket.",
+                ));
             }
         }
         crate::sandbox::validate(&mut self.sandbox, &self.project)?;
         Ok(())
     }
 
+    fn validate_limits(&self) -> Result<(), Failure> {
+        if !(1..=MAX_LIFETIME_SECONDS).contains(&self.ttl_seconds) {
+            return Err(invalid_profile_reason(&format!(
+                "ttl_seconds ({}) must be between 1 and {MAX_LIFETIME_SECONDS} (30 days).",
+                self.ttl_seconds
+            )));
+        }
+        if !(1..=MAX_TIMEOUT_SECONDS).contains(&self.timeout_seconds) {
+            return Err(invalid_profile_reason(&format!(
+                "timeout_seconds ({}) must be between 1 and {MAX_TIMEOUT_SECONDS}.",
+                self.timeout_seconds
+            )));
+        }
+        if let Some(seconds) = self.provider_timeout_seconds
+            && !(1..=MAX_PROVIDER_TIMEOUT_SECONDS).contains(&seconds)
+        {
+            return Err(invalid_profile_reason(&format!(
+                "provider_timeout_seconds ({seconds}) must be between 1 and {MAX_PROVIDER_TIMEOUT_SECONDS}."
+            )));
+        }
+        if self.cache_ttl_seconds > self.ttl_seconds {
+            return Err(invalid_profile_reason(&format!(
+                "cache_ttl_seconds ({}) cannot exceed ttl_seconds ({}).",
+                self.cache_ttl_seconds, self.ttl_seconds
+            )));
+        }
+        if self.purpose.is_empty() || self.purpose.len() > 256 {
+            return Err(invalid_profile_reason(
+                "purpose must be 1 to 256 bytes long.",
+            ));
+        }
+        if self.credentials.len() > 32 {
+            return Err(invalid_profile_reason(
+                "credentials cannot declare more than 32 entries.",
+            ));
+        }
+        if self.commands.is_empty() && self.effective_command_scope() != CommandScope::AnyCommand {
+            return Err(invalid_profile_reason(
+                "commands must contain at least one rule unless command_scope is any_command.",
+            ));
+        }
+        if self.commands.len() > 64 {
+            return Err(invalid_profile_reason(
+                "commands cannot declare more than 64 rules.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_commands(&mut self) -> Result<(), Failure> {
+        for (index, rule) in self.commands.iter_mut().enumerate() {
+            rule.executable =
+                executable_path_for(&rule.executable, &format!("commands[{index}].executable"))?;
+            validate_args_for(&rule.args, &format!("commands[{index}].args"))?;
+            validate_args_for(&rule.args_prefix, &format!("commands[{index}].args_prefix"))?;
+            if rule.any_args && (!rule.args.is_empty() || !rule.args_prefix.is_empty()) {
+                return Err(invalid_profile_reason(&format!(
+                    "commands[{index}] cannot combine any_args with args or args_prefix."
+                )));
+            }
+            if !rule.args.is_empty() && !rule.args_prefix.is_empty() {
+                return Err(invalid_profile_reason(&format!(
+                    "commands[{index}] cannot combine args and args_prefix."
+                )));
+            }
+            if let Some(names) = &rule.credentials {
+                for name in names {
+                    if !self.credentials.contains_key(name) {
+                        return Err(invalid_profile_reason(&format!(
+                            "commands[{index}].credentials references undeclared credential '{name}'."
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_credentials(&self) -> Result<(), Failure> {
+        for (name, reference) in &self.credentials {
+            if name == "TERM" || !valid_env(name) {
+                return Err(invalid_profile_reason(&format!(
+                    "credential environment name '{name}' is reserved or invalid."
+                )));
+            }
+            if reference.len() > 2048 || reference.contains(['\0', '\n', '\r']) {
+                return Err(invalid_profile_reason(&format!(
+                    "credential '{name}' has a malformed reference."
+                )));
+            }
+            match self.provider {
+                Provider::Fake => {
+                    validate_id(reference.strip_prefix("fake://").ok_or_else(|| {
+                        invalid_profile_reason(&format!(
+                            "credential '{name}' must use a fake:// reference for provider fake."
+                        ))
+                    })?)?;
+                }
+                Provider::OnePassword => {
+                    if !reference.starts_with("op://") || reference.len() <= 5 {
+                        return Err(invalid_profile_reason(&format!(
+                            "credential '{name}' must use an op:// reference for provider one_password."
+                        )));
+                    }
+                }
+                Provider::File => {
+                    let path = reference.strip_prefix("file://").ok_or_else(|| {
+                        invalid_profile_reason(&format!(
+                            "credential '{name}' must use a file:// reference for provider file."
+                        ))
+                    })?;
+                    if !Path::new(path).is_absolute() {
+                        return Err(invalid_profile_reason(&format!(
+                            "credential '{name}' file:// path must be absolute."
+                        )));
+                    }
+                }
+                Provider::PasswordStore => {
+                    let entry = reference.strip_prefix("pass://").ok_or_else(|| {
+                        invalid_profile_reason(&format!(
+                            "credential '{name}' must use a pass:// reference for provider password_store."
+                        ))
+                    })?;
+                    if entry.is_empty()
+                        || entry.starts_with(['-', '/'])
+                        || entry.split('/').any(|part| part == ".." || part.is_empty())
+                    {
+                        return Err(invalid_profile_reason(&format!(
+                            "credential '{name}' has an invalid pass:// entry."
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_providers(&mut self) -> Result<(), Failure> {
+        if matches!(self.provider, Provider::OnePassword) && !self.credentials.is_empty() {
+            let op_path = self.op_path.as_ref().ok_or_else(|| {
+                invalid_profile_reason(
+                    "op_path is required when provider is one_password with credentials.",
+                )
+            })?;
+            self.op_path = Some(executable_path_for(op_path, "op_path")?);
+        } else if self.op_path.is_some() {
+            return Err(invalid_profile_reason(
+                "op_path is only allowed when provider is one_password with credentials.",
+            ));
+        }
+        if matches!(self.provider, Provider::PasswordStore) {
+            let provider_path = self.provider_path.as_ref().ok_or_else(|| {
+                invalid_profile_reason("provider_path is required when provider is password_store.")
+            })?;
+            self.provider_path = Some(executable_path_for(provider_path, "provider_path")?);
+        } else if self.provider_path.is_some() {
+            return Err(invalid_profile_reason(
+                "provider_path is only allowed when provider is password_store.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_extra_path(&self) -> Result<(), Failure> {
+        if self.extra_path.len() > MAX_EXTRA_PATH {
+            return Err(invalid_profile_reason(&format!(
+                "extra_path cannot declare more than {MAX_EXTRA_PATH} directories."
+            )));
+        }
+        for (index, dir) in self.extra_path.iter().enumerate() {
+            let Some(text) = dir.to_str() else {
+                return Err(invalid_profile_reason(&format!(
+                    "extra_path[{index}] must be valid UTF-8."
+                )));
+            };
+            if !dir.is_absolute()
+                || text.len() > 4096
+                || text.contains(':')
+                || text.chars().any(char::is_control)
+            {
+                return Err(invalid_profile_reason(&format!(
+                    "extra_path[{index}] must be an absolute path without colons or control characters."
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_worktree_roots(&mut self) -> Result<(), Failure> {
         if self.allowed_worktree_roots.len() > MAX_WORKTREE_ROOTS {
-            return Err(invalid_profile());
+            return Err(invalid_profile_reason(&format!(
+                "allowed_worktree_roots cannot declare more than {MAX_WORKTREE_ROOTS} roots."
+            )));
         }
-        for root in &mut self.allowed_worktree_roots {
-            *root = canonical_absolute(root)?;
-            if !root.is_dir() || root == Path::new("/") {
-                return Err(invalid_profile());
+        for (index, root) in self.allowed_worktree_roots.iter_mut().enumerate() {
+            *root = canonical_absolute_for(root, &format!("allowed_worktree_roots[{index}]"))?;
+            if !root.is_dir() || *root == Path::new("/") {
+                return Err(invalid_profile_reason(&format!(
+                    "allowed_worktree_roots[{index}] must be an existing non-root directory."
+                )));
             }
         }
         self.allowed_worktree_roots.sort();
@@ -295,42 +531,68 @@ impl Profile {
 
     fn validate_environment(&self) -> Result<(), Failure> {
         if self.environment.len() > 64 || self.expose_environment.len() > 64 {
-            return Err(invalid_profile());
+            return Err(invalid_profile_reason(
+                "environment and expose_environment cannot exceed 64 entries.",
+            ));
         }
         for (name, value) in &self.environment {
-            if !valid_env(name)
-                || self.credentials.contains_key(name)
-                || value.len() > 4096
-                || value.contains('\0')
-            {
-                return Err(invalid_profile());
+            if !valid_env(name) {
+                return Err(invalid_profile_reason(&format!(
+                    "environment variable '{name}' is reserved or invalid (use extra_path for PATH; HOME/USER/LOGNAME are fixed)."
+                )));
+            }
+            if self.credentials.contains_key(name) {
+                return Err(invalid_profile_reason(&format!(
+                    "environment variable '{name}' cannot also be declared in credentials."
+                )));
+            }
+            if value.len() > 4096 || value.contains('\0') {
+                return Err(invalid_profile_reason(&format!(
+                    "environment variable '{name}' exceeds 4096 bytes or contains NUL."
+                )));
             }
         }
-        if self
+        if let Some(missing) = self
             .expose_environment
             .iter()
-            .any(|name| !self.environment.contains_key(name))
+            .find(|name| !self.environment.contains_key(*name))
         {
-            return Err(invalid_profile());
+            return Err(invalid_profile_reason(&format!(
+                "expose_environment references undeclared environment variable '{missing}'."
+            )));
         }
-        if let Some(git) = &self.git_https
-            && (git.host.is_empty()
+        if let Some(git) = &self.git_https {
+            if git.host.is_empty()
                 || git.host.len() > 253
                 || !git
                     .host
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
-                || git.username.is_empty()
+            {
+                return Err(invalid_profile_reason("git_https.host is invalid."));
+            }
+            if git.username.is_empty()
                 || git.username.len() > 256
                 || git.username.contains(['\n', '\r', '\0'])
-                || !self.credentials.contains_key(&git.token_env)
-                || self
-                    .environment
-                    .keys()
-                    .chain(self.credentials.keys())
-                    .any(|name| name.starts_with("GIT_")))
-        {
-            return Err(invalid_profile());
+            {
+                return Err(invalid_profile_reason("git_https.username is invalid."));
+            }
+            if !self.credentials.contains_key(&git.token_env) {
+                return Err(invalid_profile_reason(&format!(
+                    "git_https.token_env '{}' must be declared in credentials.",
+                    git.token_env
+                )));
+            }
+            if let Some(bad) = self
+                .environment
+                .keys()
+                .chain(self.credentials.keys())
+                .find(|name| name.starts_with("GIT_"))
+            {
+                return Err(invalid_profile_reason(&format!(
+                    "GIT_* variable '{bad}' is disallowed when git_https is enabled."
+                )));
+            }
         }
         Ok(())
     }
@@ -343,7 +605,7 @@ impl Profile {
             shell
                 .executable
                 .to_str()
-                .ok_or_else(invalid_profile)?
+                .ok_or_else(|| invalid_profile_reason("shell.executable must be valid UTF-8."))?
                 .to_owned(),
         ];
         argv.extend(shell.args.clone());
@@ -356,49 +618,60 @@ impl Profile {
         let denied = || {
             Failure::new(
                 "policy_denied",
-                "Executable and arguments must exactly match an approved command.",
+                "Executable and arguments are not allowed by this session's command policy.",
             )
         };
         let (executable, arguments) = argv.split_first().ok_or_else(denied)?;
         let path = executable_path(Path::new(executable)).map_err(|_| denied())?;
-        let allowed = match self.grant.command_scope {
+        let allowed = match self.effective_command_scope() {
             CommandScope::AnyCommand => true,
             CommandScope::AnyArgs => self.commands.iter().any(|rule| rule.executable == path),
             CommandScope::Exact => self
                 .commands
                 .iter()
-                .any(|rule| rule.executable == path && rule.args == arguments),
+                .any(|rule| rule.matches(&path, arguments)),
         };
         if allowed { Ok(()) } else { Err(denied()) }
     }
 }
 
-fn invalid_profile() -> Failure {
-    Failure::new(
-        "invalid_profile",
-        "Invalid profile; check absolute paths, references, environment names, command rules and lifetime limits.",
-    )
+fn invalid_profile_reason(detail: &str) -> Failure {
+    Failure::new("invalid_profile", detail)
 }
 
-fn canonical_absolute(path: &Path) -> Result<PathBuf, Failure> {
+fn canonical_absolute_for(path: &Path, field: &str) -> Result<PathBuf, Failure> {
     if !path.is_absolute() {
-        return Err(invalid_profile());
+        return Err(invalid_profile_reason(&format!(
+            "{field} must be an absolute path."
+        )));
     }
-    fs::canonicalize(path).map_err(|_| invalid_profile())
+    fs::canonicalize(path).map_err(|_| {
+        invalid_profile_reason(&format!("{field} does not exist or cannot be resolved."))
+    })
 }
 
 fn executable_path(path: &Path) -> Result<PathBuf, Failure> {
-    let path = canonical_absolute(path)?;
-    let metadata = fs::metadata(&path).map_err(|_| invalid_profile())?;
+    executable_path_for(path, "executable")
+}
+
+fn executable_path_for(path: &Path, field: &str) -> Result<PathBuf, Failure> {
+    let path = canonical_absolute_for(path, field)?;
+    let metadata = fs::metadata(&path).map_err(|_| {
+        invalid_profile_reason(&format!("{field} does not exist or cannot be inspected."))
+    })?;
     if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
-        return Err(invalid_profile());
+        return Err(invalid_profile_reason(&format!(
+            "{field} must be an existing executable file."
+        )));
     }
     Ok(path)
 }
 
-fn validate_args(args: &[String]) -> Result<(), Failure> {
+fn validate_args_for(args: &[String], field: &str) -> Result<(), Failure> {
     if args.len() > 256 || args.iter().any(|s| s.len() > 16_384 || s.contains('\0')) {
-        return Err(invalid_profile());
+        return Err(invalid_profile_reason(&format!(
+            "{field} exceeds argument limits or contains NUL."
+        )));
     }
     Ok(())
 }
@@ -490,6 +763,22 @@ pub enum Request {
     Resume {
         session: String,
         profile: Profile,
+    },
+    Reload {
+        session: String,
+        profile: Profile,
+    },
+    Extend {
+        session: String,
+        ttl_seconds: u64,
+    },
+    CacheStatus {},
+    CacheExtend {
+        ttl_seconds: u64,
+    },
+    CacheClear {
+        #[serde(default)]
+        target: Option<String>,
     },
     Prune {
         keep: usize,
@@ -640,6 +929,7 @@ mod tests {
             commands: vec![CommandRule {
                 executable: "/bin/echo".into(),
                 args: vec!["approved".into()],
+                ..CommandRule::default()
             }],
             op_path: None,
             ssh_auth_sock: None,
