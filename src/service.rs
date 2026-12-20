@@ -98,6 +98,25 @@ struct InFlightGuard {
     keys: Vec<(Provider, String)>,
 }
 
+impl InFlightGuard {
+    fn release_key(&mut self, provider: Provider, reference: &str) {
+        let Some(index) = self
+            .keys
+            .iter()
+            .position(|(p, r)| *p == provider && r == reference)
+        else {
+            return;
+        };
+        let key = self.keys.swap_remove(index);
+        let slot = lock(&self.state).in_flight.remove(&key);
+        if let Some(slot) = slot {
+            let (done, condvar) = &*slot;
+            *lock(done) = true;
+            condvar.notify_all();
+        }
+    }
+}
+
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         let slots: Vec<InFlightSlot> = {
@@ -846,11 +865,17 @@ impl State {
                     "Session is stopped or expired.",
                 ));
             }
-            entry.started = now;
-            entry.created_at = wall;
-            entry.profile.ttl_seconds = ttl_seconds;
-            if entry.profile.cache_ttl_seconds > 0 {
-                entry.profile.cache_ttl_seconds = ttl_seconds;
+            let remaining = Duration::from_secs(entry.profile.ttl_seconds)
+                .saturating_sub(now.since(entry.started))
+                .as_secs();
+            if ttl_seconds > remaining {
+                entry.started = now;
+                entry.created_at = wall;
+                entry.profile.ttl_seconds = ttl_seconds;
+                if entry.profile.cache_ttl_seconds > 0 {
+                    entry.profile.cache_ttl_seconds =
+                        entry.profile.cache_ttl_seconds.max(ttl_seconds);
+                }
             }
         }
         self.extend_session_cached_secrets(&id, ttl_seconds);
@@ -935,12 +960,24 @@ impl State {
     fn cache_clear(&mut self, target: Option<&str>) -> Value {
         let before = self.secret_cache.len();
         if let Some(query) = target {
-            let matching: Vec<(Provider, String)> = self
+            let mut matching: BTreeSet<(Provider, String)> = self
                 .secret_cache
                 .iter()
                 .filter(|((_, reference), secret)| reference == query || secret.env_name == query)
                 .map(|(key, _)| key.clone())
                 .collect();
+            for key in self.in_flight.keys() {
+                if key.1 == query {
+                    matching.insert(key.clone());
+                }
+            }
+            for session in self.sessions.values() {
+                for (name, reference) in &session.profile.credentials {
+                    if reference == query || name == query {
+                        matching.insert((session.profile.provider, reference.clone()));
+                    }
+                }
+            }
             for key in matching {
                 self.secret_cache.remove(&key);
                 let generation = self.key_generations.entry(key).or_insert(0);
@@ -1681,7 +1718,16 @@ fn run_operation(
     loop {
         let frame = read_frame::<_, execution::WorkerFrame>(&mut output);
         if let Ok(execution::WorkerFrame::Resolved { entries }) = frame {
+            let resolved_refs: Vec<String> = entries
+                .iter()
+                .map(|entry| entry.reference.clone())
+                .collect();
             lock(state).cache_resolved_entries(session, &stamp, entries);
+            if let Some(guard) = in_flight_guard.as_mut() {
+                for reference in &resolved_refs {
+                    guard.release_key(stamp.provider, reference);
+                }
+            }
             continue;
         }
         drop(in_flight_guard.take());
@@ -1775,7 +1821,7 @@ fn warm_credentials(state: &Shared, session: &str) -> Result<Value, Failure> {
         profile,
         missing: missing_creds,
         stamp,
-        guard,
+        mut guard,
         ..
     } = claim_in_flight(state, &id, None, true)?;
     let to_resolve = missing_creds.len();
@@ -1793,30 +1839,35 @@ fn warm_credentials(state: &Shared, session: &str) -> Result<Value, Failure> {
         control,
         output,
     } = execution::spawn_resolver(&profile, missing_creds)?;
-    let (outcome, insert_outcome) = collect_resolver_output(state, &id, &stamp, output);
+    let (outcome, insert_outcome) =
+        collect_resolver_output(state, &id, &stamp, output, guard.as_mut());
     drop(control);
     let _ = child.wait();
     drop(guard);
     outcome?;
     let mut st = lock(state);
     st.expire(Moment::now());
-    if st
+    let Some(entry) = st
         .sessions
         .get(&id)
-        .is_none_or(|entry| entry.status != "active")
-    {
+        .filter(|entry| entry.status == "active")
+    else {
         return Err(inactive());
-    }
+    };
+    let all_present = entry.profile.credentials.values().all(|reference| {
+        st.secret_cache
+            .contains_key(&(entry.profile.provider, reference.clone()))
+    });
     if insert_outcome.skipped_full {
         return Err(Failure::new(
             "cache_full",
             "Daemon secret cache capacity reached; run 'latchrun cache clear' to free space.",
         ));
     }
-    if insert_outcome.skipped_invalidated {
+    if insert_outcome.skipped_invalidated || !all_present {
         return Err(Failure::new(
             "cache_invalidated",
-            "Cache was cleared or session profile changed while credentials were resolving; retry warm.",
+            "Cache was cleared, expired, or session profile changed while credentials were resolving; retry warm.",
         ));
     }
     st.persist()?;
@@ -1834,15 +1885,25 @@ fn collect_resolver_output(
     session_id: &str,
     stamp: &ResolutionStamp,
     output: ChildStdout,
+    mut guard: Option<&mut InFlightGuard>,
 ) -> (Result<(), Failure>, CacheInsertOutcome) {
     let mut output = BufReader::new(output);
     let mut insert_outcome = CacheInsertOutcome::default();
     let outcome = loop {
         match read_frame::<_, execution::WorkerFrame>(&mut output) {
             Ok(execution::WorkerFrame::Resolved { entries }) => {
+                let resolved_refs: Vec<String> = entries
+                    .iter()
+                    .map(|entry| entry.reference.clone())
+                    .collect();
                 let res = lock(state).cache_resolved_entries(session_id, stamp, entries);
                 insert_outcome.skipped_full |= res.skipped_full;
                 insert_outcome.skipped_invalidated |= res.skipped_invalidated;
+                if let Some(in_flight) = guard.as_deref_mut() {
+                    for reference in &resolved_refs {
+                        in_flight.release_key(stamp.provider, reference);
+                    }
+                }
             }
             Ok(execution::WorkerFrame::Output {
                 response: Response::Finished { exit_code: 0 },

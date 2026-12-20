@@ -744,9 +744,7 @@ fn session_up(
         Response::Error { code, message } => return Err(Failure { code, message }),
         _ => return Err(Failure::new("protocol", "Unexpected service response.")),
     };
-    let should_warm =
-        (options.unattended_seconds.is_some() || options.warm || profile.warm_on_start)
-            && !profile.credentials.is_empty();
+    let should_warm = options.unattended_seconds.is_some() || options.warm || profile.warm_on_start;
     let created_or_resumed = matches!(action.as_str(), "started" | "resumed");
     let fail_closed = options.unattended_seconds.is_some() && created_or_resumed;
     if should_warm && let Err(error) = warm_credentials(runtime, name) {

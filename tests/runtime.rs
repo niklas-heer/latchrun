@@ -1486,3 +1486,174 @@ fn service_start_preserves_legacy_daemon_with_active_session() {
         "{output:?}"
     );
 }
+
+#[test]
+fn singleflight_wakes_waiters_before_silent_command_finishes() {
+    let service = Service::start();
+    let log = service.root.join("silent-sf.log");
+    let pass_bin = service.root.join("fast-pass");
+    fs::write(
+        &pass_bin,
+        format!(
+            "#!/bin/sh\nsleep 0.25\nprintf '%s\\n' \"$2\" >> \"{}\"\nprintf 'val-%s\\n' \"$2\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&pass_bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let slow_silent = "sleep 3; test \"$S\" = val-s";
+    let fast_cmd = "test \"$S\" = val-s && printf fast";
+    let profile = json!({
+        "project": service.project,
+        "purpose": "silent singleflight test",
+        "ttl_seconds": 3600,
+        "cache_ttl_seconds": 3600,
+        "timeout_seconds": 10,
+        "provider": "password_store",
+        "provider_path": pass_bin,
+        "credentials": {"S": "pass://s"},
+        "commands": [
+            {"executable": "/bin/sh", "args": ["-c", slow_silent]},
+            {"executable": "/bin/sh", "args": ["-c", fast_cmd]}
+        ]
+    });
+    let path = write_profile(&service, "silent-sf.json", &profile);
+    assert!(
+        captured(&service, &["session", "start", "sf", "--profile", &path])
+            .status
+            .success()
+    );
+
+    let root = service.root.clone();
+    let leader = thread::spawn(move || {
+        Command::new(env!("CARGO_BIN_EXE_latchrun"))
+            .env_clear()
+            .arg("--runtime-dir")
+            .arg(&root)
+            .args([
+                "run",
+                "sf",
+                "--operation",
+                "sf-slow",
+                "--",
+                "/bin/sh",
+                "-c",
+                slow_silent,
+            ])
+            .output()
+            .unwrap()
+    });
+    thread::sleep(Duration::from_millis(80));
+    let started = Instant::now();
+    let waiter = captured(
+        &service,
+        &[
+            "run",
+            "sf",
+            "--operation",
+            "sf-fast",
+            "--",
+            "/bin/sh",
+            "-c",
+            fast_cmd,
+        ],
+    );
+    let waiter_elapsed = started.elapsed();
+    assert!(waiter.status.success(), "{waiter:?}");
+    assert_eq!(waiter.stdout, b"fast");
+    assert!(
+        waiter_elapsed < Duration::from_millis(1800),
+        "waiter stalled behind silent command: {waiter_elapsed:?}"
+    );
+    assert!(leader.join().unwrap().status.success());
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn targeted_clear_during_in_flight_lookup_and_adhoc_warm_and_non_shortening_session_extend() {
+    let service = Service::start();
+    let slow_pass = service.root.join("clear-inflight-pass");
+    fs::write(&slow_pass, "#!/bin/sh\nsleep 0.6\nprintf 'late\\n'\n").unwrap();
+    fs::set_permissions(&slow_pass, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut profile = service.profile("true");
+    profile["provider"] = json!("password_store");
+    profile["provider_path"] = json!(&slow_pass);
+    profile["credentials"] = json!({"SLOW": "pass://slow"});
+    let path = write_profile(&service, "inflight.json", &profile);
+    assert!(
+        captured(
+            &service,
+            &["session", "start", "ci", "--profile", &path, "--for", "1w"]
+        )
+        .status
+        .success()
+    );
+
+    // Trigger warm in background, then clear SLOW while the initial lookup is in flight.
+    let root = service.root.clone();
+    let warming = thread::spawn(move || {
+        Command::new(env!("CARGO_BIN_EXE_latchrun"))
+            .env_clear()
+            .arg("--runtime-dir")
+            .arg(&root)
+            .args(["session", "up", "ci", "--warm"])
+            .output()
+            .unwrap()
+    });
+    thread::sleep(Duration::from_millis(150));
+    assert!(
+        captured(&service, &["cache", "clear", "SLOW"])
+            .status
+            .success()
+    );
+    let warm_out = warming.join().unwrap();
+    assert!(!warm_out.status.success(), "{warm_out:?}");
+    assert!(
+        String::from_utf8_lossy(&warm_out.stderr).contains("cache_invalidated"),
+        "{warm_out:?}"
+    );
+    let status: Value =
+        serde_json::from_slice(&captured(&service, &["cache", "status"]).stdout).unwrap();
+    assert_eq!(status["count"], 0);
+
+    // Ad-hoc `session up NAME --warm` warms preserved credentials of an active session,
+    // and `session extend` never shortens a 30-day session when asked for 7d.
+    let mut lazy = service.profile("true");
+    lazy["credentials"] = json!({"TOK": "fake://tok"});
+    let lazy_path = write_profile(&service, "lazy.json", &lazy);
+    let started = captured(
+        &service,
+        &[
+            "session",
+            "start",
+            "long30",
+            "--profile",
+            &lazy_path,
+            "--for",
+            "30d",
+        ],
+    );
+    assert!(started.status.success(), "{started:?}");
+    let exp30 = serde_json::from_slice::<Value>(&started.stdout).unwrap()["expires_at"]
+        .as_u64()
+        .unwrap();
+
+    let warmed = captured(&service, &["session", "up", "long30", "--warm"]);
+    assert!(warmed.status.success(), "{warmed:?}");
+    let cache_after: Value =
+        serde_json::from_slice(&captured(&service, &["cache", "status"]).stdout).unwrap();
+    assert_eq!(cache_after["count"], 1);
+
+    let extended = captured(&service, &["session", "extend", "long30", "--for", "7d"]);
+    assert!(extended.status.success(), "{extended:?}");
+    let exp_after =
+        serde_json::from_slice::<Value>(&extended.stdout).unwrap()["session"]["expires_at"]
+            .as_u64()
+            .unwrap();
+    assert!(
+        exp_after >= exp30,
+        "session extend shortened 30d session: {exp30} -> {exp_after}"
+    );
+}
