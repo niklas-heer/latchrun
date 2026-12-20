@@ -1657,3 +1657,85 @@ fn targeted_clear_during_in_flight_lookup_and_adhoc_warm_and_non_shortening_sess
         "session extend shortened 30d session: {exp30} -> {exp_after}"
     );
 }
+
+#[test]
+fn warm_reports_cache_invalidated_when_an_already_cached_entry_is_cleared_mid_warm() {
+    let service = Service::start();
+    let pass_bin = service.root.join("staged-pass");
+    fs::write(
+        &pass_bin,
+        "#!/bin/sh\nif [ \"$2\" = second ]; then sleep 0.6; fi\nprintf 'v-%s\\n' \"$2\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&pass_bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Pre-cache `first` through session 1.
+    let mut seed = service.profile("true");
+    seed["provider"] = json!("password_store");
+    seed["provider_path"] = json!(&pass_bin);
+    seed["credentials"] = json!({"FIRST": "pass://first"});
+    let seed_path = write_profile(&service, "seed-first.json", &seed);
+    assert!(
+        captured(
+            &service,
+            &[
+                "session",
+                "start",
+                "s1",
+                "--profile",
+                &seed_path,
+                "--for",
+                "1w",
+                "--warm"
+            ]
+        )
+        .status
+        .success()
+    );
+
+    // Session 2 declares `first` (already cached) and `second` (slow). Clear `first` while `second` resolves.
+    let mut both = service.profile("true");
+    both["provider"] = json!("password_store");
+    both["provider_path"] = json!(&pass_bin);
+    both["credentials"] = json!({"FIRST": "pass://first", "SECOND": "pass://second"});
+    let both_path = write_profile(&service, "both.json", &both);
+    assert!(
+        captured(
+            &service,
+            &[
+                "session",
+                "start",
+                "s2",
+                "--profile",
+                &both_path,
+                "--for",
+                "1w"
+            ]
+        )
+        .status
+        .success()
+    );
+
+    let root = service.root.clone();
+    let warming = thread::spawn(move || {
+        Command::new(env!("CARGO_BIN_EXE_latchrun"))
+            .env_clear()
+            .arg("--runtime-dir")
+            .arg(&root)
+            .args(["session", "up", "s2", "--warm"])
+            .output()
+            .unwrap()
+    });
+    thread::sleep(Duration::from_millis(150));
+    assert!(
+        captured(&service, &["cache", "clear", "FIRST"])
+            .status
+            .success()
+    );
+    let out = warming.join().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cache_invalidated"),
+        "{out:?}"
+    );
+}
