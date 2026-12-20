@@ -3,6 +3,23 @@
 Generated from [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 See [the release policy](docs/releasing.md) for versioning and compatibility.
 
+## [0.5.0](https://github.com/niklas-heer/latchrun/releases/tag/v0.5.0) - 2026-12-20
+
+This release turns Latchrun's credential cache into a shared in-memory secrets cache across sessions with lifetimes up to 30 days, adds idempotent session and cache commands, and exposes shared-cache controls in MCP and the dashboard. Existing profiles and CLI commands remain compatible. After upgrading, run `latchrun service start` (or `latchrun service restart` when ready to replace a daemon that still holds active sessions).
+
+### Features
+
+- **cache:** Share cached secrets in daemon memory by `(provider, reference)` for up to 30 days (`s`, `m`, `h`, `d`, `w` duration units), lifting the 15-minute attended cache cap. New sessions and topics reuse already-cached secrets and query providers only for missing or expired ones. ([b532679](https://github.com/niklas-heer/latchrun/commit/b532679))
+- **cli:** Add idempotent `session up`, `session extend`, `session reload`, `session ready`, `session list`, `cache status|list|extend|clear`, and `profile check FILE [-- CMD]`. Support `--cwd` and `--status-only` on `run`, bare executable lookup on the session `PATH`, and `systemd-run --user --unit=latchrun` startup for the default Linux runtime. ([b532679](https://github.com/niklas-heer/latchrun/commit/b532679), [3f3035f](https://github.com/niklas-heer/latchrun/commit/3f3035f))
+- **profiles:** Allow profile defaults (`command_scope`, `warm_on_start`, `inherit_cache`, `extra_path`, `provider_timeout_seconds`), per-rule `args_prefix`, `any_args`, and on-demand `credentials` subsets, and specific `invalid_profile` validation messages. Raise default provider timeout from 30s to 120s with a distinct `provider_timeout` error code and separate provider resolution from command execution timeouts. ([b532679](https://github.com/niklas-heer/latchrun/commit/b532679), [3f3035f](https://github.com/niklas-heer/latchrun/commit/3f3035f))
+- **concurrency:** Coordinate concurrent cold provider lookups with daemon-wide singleflight deduplication, per-entry streaming, per-key invalidation, profile revisions, and non-shortening renewals (`warm`, `session extend`, and `cache extend`). ([3f3035f](https://github.com/niklas-heer/latchrun/commit/3f3035f), [7f7bf40](https://github.com/niklas-heer/latchrun/commit/7f7bf40))
+- **mcp & dashboard:** Add `latchrun_cache_status`, `latchrun_cache_extend`, `latchrun_extend`, and optional `working_dir` on `latchrun_run` in MCP, plus a Shared Secrets Cache panel and `/api/cache`, `/api/cache/extend`, `/api/cache/clear`, and `/api/session/extend` routes in the local dashboard. ([3f3035f](https://github.com/niklas-heer/latchrun/commit/3f3035f))
+- **upgrades:** Keep an active daemon alive on `service start` (including pre-0.5 daemons) until explicit `service restart`. ([b532679](https://github.com/niklas-heer/latchrun/commit/b532679), [3f3035f](https://github.com/niklas-heer/latchrun/commit/3f3035f))
+
+### Tests
+
+- **cache:** Cover singleflight wake-up, targeted in-flight clears, mid-warm cache invalidation, ad-hoc warming, non-shortening extensions, legacy daemon upgrade safety, MCP cache tools, and dashboard cache routes. ([b532679](https://github.com/niklas-heer/latchrun/commit/b532679), [3f3035f](https://github.com/niklas-heer/latchrun/commit/3f3035f), [7f7bf40](https://github.com/niklas-heer/latchrun/commit/7f7bf40), [05d2cdd](https://github.com/niklas-heer/latchrun/commit/05d2cdd))
+
 ## [0.4.5](https://github.com/niklas-heer/latchrun/releases/tag/v0.4.5) - 2026-12-17
 
 This release changes a setting of the project website. The `latchrun` program works the same as in 0.4.4, so you can skip this upgrade. If you do upgrade, run `latchrun service start` to replace the old service. Restarting it ends its active sessions.
