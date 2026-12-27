@@ -64,6 +64,7 @@ jobs:
           tar -xzf "dist/latchrun-v${RELEASE_VERSION}-${RELEASE_TARGET}.tar.gz" -C "$extracted"
           ldd --version
           sh scripts/smoke-release.sh "$extracted/latchrun"
+          docker run --rm --network none -v "$extracted/latchrun:/latchrun:ro" debian:12-slim /latchrun --version
       - name: Install native macOS toolchain
         if: runner.os == 'macOS'
         uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
