@@ -73,11 +73,11 @@ GitHub release archives are named `latchrun-vX.Y.Z-TARGET.tar.gz`:
 | --- | --- |
 | `aarch64-apple-darwin` | macOS 15+, Apple Silicon |
 | `x86_64-apple-darwin` | macOS 15+, Intel |
-| `aarch64-unknown-linux-gnu` | Linux with glibc 2.39+, ARM64 |
-| `x86_64-unknown-linux-gnu` | Linux with glibc 2.39+, x86-64 |
+| `aarch64-unknown-linux-gnu` | Linux with glibc 2.28+, ARM64 |
+| `x86_64-unknown-linux-gnu` | Linux with glibc 2.28+, x86-64 |
 
 Archives contain the executable at their root, README/documentation, the MIT license and dependency license notices. Linux sandboxing requires a working bubblewrap installation and namespace permissions; credential providers require their own tools and authorization. Provider tools are not bundled. The initial macOS binaries are not Developer ID signed or notarized. Cargo registry publication remains disabled; supported distribution is GitHub Releases and the Homebrew tap.
 
-macOS builds explicitly set and verify deployment target 15.0. Linux builds use the pinned Dagger image, report the binary's required GLIBC symbol versions, and smoke-test the extracted archives on Ubuntu 24.04 runners with glibc 2.39. These are glibc builds, not musl/Alpine binaries. Older systems can try a source build but are outside the prebuilt compatibility claim.
+macOS builds explicitly set and verify deployment target 15.0. Linux builds use the pinned Dagger image and [`scripts/build-linux.sh`](../scripts/build-linux.sh), which links against glibc 2.28 with Zig and fails if the binary needs anything newer. The workflow smoke-tests the extracted archives on Ubuntu 24.04 and starts the binary on Debian 12. These are glibc builds, not musl/Alpine binaries. Older systems can try a source build but are outside the prebuilt compatibility claim.
 
 The release workflow, packaging script and [accepted distribution decision](decisions/2026-09-19_192325593_semantic-versions-generated-notes-and-homebrew-distribution.md) define the process. Each tag workflow records its actual platform checks; a source build or successful checksum alone is not platform verification.

@@ -3,6 +3,14 @@
 Generated from [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 See [the release policy](docs/releasing.md) for versioning and compatibility.
 
+## [0.5.1](https://github.com/niklas-heer/latchrun/releases/tag/v0.5.1) - 2026-12-27
+
+This release makes the prebuilt Linux binaries run on older systems. Commands and profiles work the same as in 0.5.0. After upgrading, run `latchrun service start`, or `latchrun service restart` to replace a service that still holds active sessions. Restarting ends those sessions.
+
+### Fixes
+
+- **release:** Support Linux systems from glibc 2.28, for example Debian 10, Ubuntu 20.04 or RHEL 8. The binaries needed glibc 2.39 before. ([b51ac03](https://github.com/niklas-heer/latchrun/commit/b51ac03))
+
 ## [0.5.0](https://github.com/niklas-heer/latchrun/releases/tag/v0.5.0) - 2026-12-20
 
 This release turns Latchrun's credential cache into a shared in-memory secrets cache across sessions with lifetimes up to 30 days, adds idempotent session and cache commands, and exposes shared-cache controls in MCP and the dashboard. Existing profiles and CLI commands remain compatible. After upgrading, run `latchrun service start` (or `latchrun service restart` when ready to replace a daemon that still holds active sessions).

@@ -69,7 +69,7 @@ type LatchrunCi {
       .withExec(["sh", "scripts/package-release.sh", "check", version, target])
       .withMountedCache("/src/target", cacheVolume("latchrun-release-rust-1-97-1-target"), sharing: CacheSharingMode.LOCKED)
       .withExec(["mise", "run", "check"], insecureRootCapabilities: true)
-      .withExec(["cargo", "build", "--locked", "--release", "--target", target])
+      .withExec(["sh", "scripts/build-linux.sh", target])
       .withExec(["sh", "scripts/package-release.sh", "package", version, target, epoch, "target/" + target + "/release/latchrun", "/out"])
       .directory("/out")
   }
